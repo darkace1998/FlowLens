@@ -23,11 +23,11 @@ func TestMatchIPNoStringPrefix(t *testing.T) {
 		ip, filter string
 		want       bool
 	}{
-		{"10.0.12.3", "10.0.1", false},  // not in 10.0.1.0/24
-		{"172.16.0.5", "1", false},      // must not match on first character
-		{"10.0.1.5", "10.0.1", true},    // 10.0.1.0/24
-		{"10.9.9.9", "10", true},        // 10.0.0.0/8
-		{"10.1.2.3", "10.0.0.0/8", true},// CIDR
+		{"10.0.12.3", "10.0.1", false},   // not in 10.0.1.0/24
+		{"172.16.0.5", "1", false},       // must not match on first character
+		{"10.0.1.5", "10.0.1", true},     // 10.0.1.0/24
+		{"10.9.9.9", "10", true},         // 10.0.0.0/8
+		{"10.1.2.3", "10.0.0.0/8", true}, // CIDR
 		{"192.168.1.1", "192.168.1.1", true},
 		{"192.168.1.2", "192.168.1.1", false},
 	}
@@ -46,16 +46,16 @@ func TestFilterFlowsTimeLocalFormat(t *testing.T) {
 		Protocol: 6, Bytes: 100, Packets: 1,
 	}}
 	q := url.Values{"start": {"2024-01-02T16:00"}, "end": {"2024-01-02T17:00"}}
-	if got := filterFlows(flows, flowFiltersFromQuery(q)); len(got) != 0 {
+	if got := filterFlows(flows, newFlowFilter(q, nil)); len(got) != 0 {
 		t.Errorf("datetime-local start filter: got %d flows, want 0 (flow at 15:30 is before 16:00)", len(got))
 	}
 	q2 := url.Values{"start": {"2024-01-02T15:00"}, "end": {"2024-01-02T16:00"}}
-	if got := filterFlows(flows, flowFiltersFromQuery(q2)); len(got) != 1 {
+	if got := filterFlows(flows, newFlowFilter(q2, nil)); len(got) != 1 {
 		t.Errorf("datetime-local range containing flow: got %d flows, want 1", len(got))
 	}
 	// RFC3339 still works
 	q3 := url.Values{"start": {"2024-01-02T16:00:00Z"}}
-	if got := filterFlows(flows, flowFiltersFromQuery(q3)); len(got) != 0 {
+	if got := filterFlows(flows, newFlowFilter(q3, nil)); len(got) != 0 {
 		t.Errorf("RFC3339 start filter: got %d flows, want 0", len(got))
 	}
 }
@@ -140,12 +140,12 @@ func TestFilterFlowsZeroValues(t *testing.T) {
 	}
 	// tos=0 must match only the ToS=0 flow
 	q := url.Values{"tos": {"0"}}
-	if got := filterFlows(flows, flowFiltersFromQuery(q)); len(got) != 1 || got[0].ToS != 0 {
+	if got := filterFlows(flows, newFlowFilter(q, nil)); len(got) != 1 || got[0].ToS != 0 {
 		t.Errorf("tos=0 filter: got %d flows, want 1 (the ToS=0 flow)", len(got))
 	}
 	// vlan=0 must match only the untagged flow
 	q = url.Values{"vlan": {"0"}}
-	if got := filterFlows(flows, flowFiltersFromQuery(q)); len(got) != 1 || got[0].VLAN != 0 {
+	if got := filterFlows(flows, newFlowFilter(q, nil)); len(got) != 1 || got[0].VLAN != 0 {
 		t.Errorf("vlan=0 filter: got %d flows, want 1 (the VLAN=0 flow)", len(got))
 	}
 }

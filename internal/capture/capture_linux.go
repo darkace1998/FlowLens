@@ -4,11 +4,15 @@ package capture
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"syscall"
 	"time"
 )
+
+// readErrorBackoff is the pause after a failed read.
+const readErrorBackoff = time.Second
 
 // startCapture opens an AF_PACKET raw socket on the specified device and reads
 // packets until Stop is called.
@@ -70,10 +74,16 @@ func (s *Source) startCapture(device string, snapLen int) error {
 		n, _, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			// Timeout is expected; just loop and check stopCh.
-			if errno, ok := err.(syscall.Errno); ok && (errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK) {
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EINTR) {
 				continue
 			}
+			// Errors such as ENETDOWN persist until the link returns, so wait
+			// rather than flooding the log.
 			logger().Warn("Capture read error on %s: %v", device, err)
+			select {
+			case <-s.stopCh:
+			case <-time.After(readErrorBackoff):
+			}
 			continue
 		}
 

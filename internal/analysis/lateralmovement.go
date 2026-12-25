@@ -53,18 +53,6 @@ func (LateralMovementDetector) Analyze(store storage.Storage, cfg config.Analysi
 
 	scanners := make(map[sourceKey]*targetStats)
 
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
-
 	for _, f := range flows {
 		// Only consider TCP flows for these specific services.
 		if f.Protocol != 6 {
@@ -75,7 +63,7 @@ func (LateralMovementDetector) Analyze(store storage.Storage, cfg config.Analysi
 			continue
 		}
 
-		key := sourceKey{srcIP: to16(f.SrcAddr)}
+		key := sourceKey{srcIP: ipKey(f.SrcAddr)}
 		s, ok := scanners[key]
 		if !ok {
 			s = &targetStats{
@@ -120,7 +108,7 @@ func (LateralMovementDetector) Analyze(store storage.Storage, cfg config.Analysi
 
 	now := time.Now()
 	advisories := make([]Advisory, 0, len(results))
-	windowStr := formatWindowShort(queryWindow(cfg))
+	windowStr := model.FormatDurationShort(queryWindow(cfg))
 
 	for _, r := range results {
 		srcStr := model.SafeIPString(r.key.srcIP[:])

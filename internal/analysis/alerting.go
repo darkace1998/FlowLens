@@ -3,7 +3,9 @@ package analysis
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/darkace1998/FlowLens/internal/logging"
@@ -29,8 +31,8 @@ var webhookClient = &http.Client{
 
 // sendWebhook sends new advisories to the configured webhook URL.
 // It is a no-op if url is empty or advisories is empty.
-func sendWebhook(url string, advisories []Advisory) {
-	if url == "" || len(advisories) == 0 {
+func sendWebhook(webhookURL string, advisories []Advisory) {
+	if webhookURL == "" || len(advisories) == 0 {
 		return
 	}
 
@@ -53,9 +55,14 @@ func sendWebhook(url string, advisories []Advisory) {
 		return
 	}
 
-	resp, err := webhookClient.Post(url, "application/json", bytes.NewReader(body))
+	target := webhookHost(webhookURL)
+	resp, err := webhookClient.Post(webhookURL, "application/json", bytes.NewReader(body))
 	if err != nil {
-		logging.Default().Warn("Webhook: POST to %s failed: %v", url, err)
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err // the wrapper repeats the full URL
+		}
+		logging.Default().Warn("Webhook: POST to %s failed: %v", target, err)
 		return
 	}
 	defer func() {
@@ -65,8 +72,18 @@ func sendWebhook(url string, advisories []Advisory) {
 	}()
 
 	if resp.StatusCode >= 300 {
-		logging.Default().Warn("Webhook: POST to %s returned status %d", url, resp.StatusCode)
+		logging.Default().Warn("Webhook: POST to %s returned status %d", target, resp.StatusCode)
 	} else {
-		logging.Default().Info("Webhook: sent %d advisory(ies) to %s (status %d)", len(advisories), url, resp.StatusCode)
+		logging.Default().Info("Webhook: sent %d advisory(ies) to %s (status %d)", len(advisories), target, resp.StatusCode)
 	}
+}
+
+// webhookHost returns the part of a webhook URL that is safe to log. Services
+// such as Slack and Discord put the secret token in the path.
+func webhookHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "(invalid URL)"
+	}
+	return u.Host
 }

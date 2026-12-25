@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/darkace1998/FlowLens/internal/config"
@@ -35,26 +36,14 @@ func (ScanDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig) []
 	}
 	srcPorts := make(map[[16]byte]map[scanKey]struct{})
 
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
-
 	for _, f := range flows {
 		// Only consider TCP and UDP flows for scan detection.
 		if f.Protocol != 6 && f.Protocol != 17 {
 			continue
 		}
 
-		src := to16(f.SrcAddr)
-		key := scanKey{DstIP: to16(f.DstAddr), DstPort: f.DstPort}
+		src := ipKey(f.SrcAddr)
+		key := scanKey{DstIP: ipKey(f.DstAddr), DstPort: f.DstPort}
 
 		if _, ok := srcPorts[src]; !ok {
 			srcPorts[src] = make(map[scanKey]struct{})
@@ -67,23 +56,30 @@ func (ScanDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig) []
 		threshold = 500
 	}
 
-	now := time.Now()
-	advisories := make([]Advisory, 0, len(srcPorts))
-
+	type result struct {
+		src         [16]byte
+		uniqueCount int
+	}
+	var results []result
 	for src, ports := range srcPorts {
-		uniqueCount := len(ports)
-		if uniqueCount < threshold {
-			continue
+		if len(ports) >= threshold {
+			results = append(results, result{src: src, uniqueCount: len(ports)})
 		}
+	}
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].uniqueCount > results[j].uniqueCount
+	})
+	if len(results) > 10 {
+		results = results[:10]
+	}
 
-		srcStr := ""
-		if src == [16]byte{} {
-			srcStr = "0.0.0.0"
-		} else {
-			// Convert back using net.IP
-			// We can format it explicitly or rely on fmt %v but we need net package or we need to import it
-			srcStr = model.SafeIPString(src[:])
-		}
+	now := time.Now()
+	advisories := make([]Advisory, 0, len(results))
+
+	for _, r := range results {
+		uniqueCount := r.uniqueCount
+
+		srcStr := ipKeyString(r.src)
 
 		sev := WARNING
 		if uniqueCount >= threshold*3 {
@@ -96,7 +92,7 @@ func (ScanDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig) []
 			Title:     fmt.Sprintf("Port Scan Detected: %s", srcStr),
 			Description: fmt.Sprintf(
 				"%s contacted %d unique destination port/IP combinations in the last %s (threshold: %d).",
-				srcStr, uniqueCount, formatWindowShort(queryWindow(cfg)), threshold,
+				srcStr, uniqueCount, model.FormatDurationShort(queryWindow(cfg)), threshold,
 			),
 			Action: fmt.Sprintf(
 				"Investigate %s for potential reconnaissance activity. Consider blocking if unauthorized.",

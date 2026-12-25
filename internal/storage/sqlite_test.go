@@ -260,7 +260,7 @@ func TestSQLiteStore_QueryReport(t *testing.T) {
 		t.Fatalf("Insert failed: %v", err)
 	}
 
-	rows, err := store.QueryReport(now.Add(-10*time.Minute), now, "app_proto")
+	rows, err := store.QueryReport(now.Add(-10*time.Minute), now, "app_proto", "bytes")
 	if err != nil {
 		t.Fatalf("QueryReport failed: %v", err)
 	}
@@ -282,7 +282,7 @@ func TestSQLiteStore_QueryReport_InvalidGroupBy(t *testing.T) {
 	store := newTestSQLite(t)
 	defer store.Close()
 
-	_, err := store.QueryReport(time.Now().Add(-time.Hour), time.Now(), "DROP TABLE flows")
+	_, err := store.QueryReport(time.Now().Add(-time.Hour), time.Now(), "DROP TABLE flows", "bytes")
 	if err == nil {
 		t.Fatal("QueryReport should reject invalid group-by columns")
 	}

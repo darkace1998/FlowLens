@@ -15,7 +15,7 @@
   .filter-presets summary { cursor: pointer; font-weight: bold; padding: 0.25em 0.5em; background: var(--card); border-radius: 4px; color: var(--text); border: 1px solid var(--border); }
   .filter-presets-content { margin-top: 0.5em; padding: 0.5em; background: var(--card); border-radius: 4px; border: 1px solid var(--border); }
   .filter-presets-content strong { color: var(--text); }
-  .filter-presets-content span { margin-right: 0.5em; white-space: nowrap; }
+  .preset-item { margin-right: 0.5em; white-space: nowrap; }
   .preset-btn { padding: 0.25em 0.5em; }
   .preset-form { display: inline; margin-left: 0.25em; }
   .preset-delete-btn { padding: 0.25em 0.5em; }
@@ -45,9 +45,9 @@
   <label><input type="checkbox" id="col-category" checked onchange="toggleCol('category')"> Category</label>
   <label><input type="checkbox" id="col-bytes" checked onchange="toggleCol('bytes')"> Bytes</label>
   <label><input type="checkbox" id="col-packets" checked onchange="toggleCol('packets')"> Packets</label>
-  <label><input type="checkbox" id="col-tcpflags" onchange="toggleCol('tcpflags')"> TCP Flags</label>
+  <label><input type="checkbox" id="col-tcpflags" checked onchange="toggleCol('tcpflags')"> TCP Flags</label>
   <label><input type="checkbox" id="col-throughput" checked onchange="toggleCol('throughput')"> Throughput</label>
-  <label><input type="checkbox" id="col-rtt" onchange="toggleCol('rtt')"> RTT</label>
+  <label><input type="checkbox" id="col-rtt" checked onchange="toggleCol('rtt')"> RTT</label>
   <label><input type="checkbox" id="col-duration" checked onchange="toggleCol('duration')"> Duration</label>
   <label><input type="checkbox" id="col-age" checked onchange="toggleCol('age')"> Age</label>
   <label><input type="checkbox" id="col-iniface" onchange="toggleCol('iniface')"> In Iface</label>
@@ -99,79 +99,82 @@
     <details open>
       <summary>Common Filters</summary>
       <div class="filter-row">
-        <label>IP <input type="text" name="ip" value="{{.FilterIP}}" placeholder="src or dst" /></label>
-        <label>Src IP <input type="text" name="src_ip" value="{{.FilterSrcIP}}" placeholder="e.g. 10.0.1" /></label>
-        <label>Dst IP <input type="text" name="dst_ip" value="{{.FilterDstIP}}" placeholder="e.g. 192.168" /></label>
-        <label>Port <input type="text" name="port" value="{{.FilterPort}}" placeholder="e.g. 443" /></label>
-        <label>Protocol <input type="text" name="protocol" value="{{.FilterProtocol}}" placeholder="tcp/udp/6/17" /></label>
+        <label>IP <input type="text" name="ip" value="{{.Filters.Get "ip"}}" placeholder="src or dst" /></label>
+        <label>Src IP <input type="text" name="src_ip" value="{{.Filters.Get "src_ip"}}" placeholder="e.g. 10.0.1" /></label>
+        <label>Dst IP <input type="text" name="dst_ip" value="{{.Filters.Get "dst_ip"}}" placeholder="e.g. 192.168" /></label>
+        <label>Port <input type="text" name="port" value="{{.Filters.Get "port"}}" placeholder="e.g. 443" /></label>
+        <label>Protocol <input type="text" name="protocol" value="{{.Filters.Get "protocol"}}" placeholder="e.g. tcp, 17" /></label>
       </div>
       <div class="filter-row">
-        <label>App Protocol <input type="text" name="app_proto" value="{{.FilterAppProto}}" placeholder="e.g. HTTP, DNS" /></label>
-        <label>App Category <input type="text" name="app_cat" value="{{.FilterAppCat}}" placeholder="e.g. Web, Database" /></label>
-        <label>Bytes Min <input type="number" name="bytes_min" value="{{if .FilterBytesMin}}{{.FilterBytesMin}}{{end}}" placeholder="min bytes" /></label>
-        <label>Bytes Max <input type="number" name="bytes_max" value="{{if .FilterBytesMax}}{{.FilterBytesMax}}{{end}}" placeholder="max bytes" /></label>
+        <label>App Protocol <input type="text" name="app_proto" value="{{.Filters.Get "app_proto"}}" placeholder="e.g. HTTP, DNS" /></label>
+        <label>App Category <input type="text" name="app_cat" value="{{.Filters.Get "app_cat"}}" placeholder="e.g. Web, Database" /></label>
+        <label>Bytes Min <input type="number" name="bytes_min" value="{{.Filters.Get "bytes_min"}}" placeholder="min bytes" /></label>
+        <label>Bytes Max <input type="number" name="bytes_max" value="{{.Filters.Get "bytes_max"}}" placeholder="max bytes" /></label>
       </div>
       <div class="filter-row">
-        <label>Time Range <input type="datetime-local" name="start" value="{{.FilterStart}}" /> to <input type="datetime-local" name="end" value="{{.FilterEnd}}" /></label>
+        <label>Time Range (UTC) <input type="datetime-local" name="start" value="{{.Filters.Get "start"}}" /> to <input type="datetime-local" name="end" value="{{.Filters.Get "end"}}" /></label>
         <button type="submit">Filter</button>
         <a href="/flows" class="btn-clear">Clear</a>
       </div>
     </details>
   </div>
   <div class="filter-section">
-    <details>
+    <details{{if .AdvancedFilters}} open{{end}}>
       <summary>Advanced Filters</summary>
       <div class="filter-row">
-        <label>TCP Flags <input type="text" name="tcp_flags" value="{{.FilterTCPFlags}}" placeholder="e.g. SYN,ACK, 0x12" /></label>
-        <label>ToS <input type="number" name="tos" value="{{if .FilterToS}}{{.FilterToS}}{{end}}" min="0" max="255" placeholder="ToS/DSCP" /></label>
-        <label>In Iface <input type="text" name="in_iface" value="{{.FilterInIface}}" placeholder="e.g. eth0" /></label>
-        <label>Out Iface <input type="text" name="out_iface" value="{{.FilterOutIface}}" placeholder="e.g. eth1" /></label>
+        <label>TCP Flags <input type="text" name="tcp_flags" value="{{.Filters.Get "tcp_flags"}}" placeholder="e.g. SYN,ACK or 0x12" /></label>
+        <label>ToS <input type="number" name="tos" value="{{.Filters.Get "tos"}}" min="0" max="255" placeholder="ToS byte" /></label>
+        <label>In Iface <input type="text" name="in_iface" value="{{.Filters.Get "in_iface"}}" placeholder="name or index" /></label>
+        <label>Out Iface <input type="text" name="out_iface" value="{{.Filters.Get "out_iface"}}" placeholder="name or index" /></label>
       </div>
       <div class="filter-row">
-        <label>Src AS <input type="number" name="src_as" value="{{if .FilterSrcAS}}{{.FilterSrcAS}}{{end}}" placeholder="source AS" /></label>
-        <label>Dst AS <input type="number" name="dst_as" value="{{if .FilterDstAS}}{{.FilterDstAS}}{{end}}" placeholder="dest AS" /></label>
-        <label>Src MAC <input type="text" name="src_mac" value="{{.FilterSrcMAC}}" placeholder="e.g. 00:11:22:33:44:55" /></label>
-        <label>Dst MAC <input type="text" name="dst_mac" value="{{.FilterDstMAC}}" placeholder="e.g. aa:bb:cc:dd:ee:ff" /></label>
+        <label>Src AS <input type="number" name="src_as" value="{{.Filters.Get "src_as"}}" placeholder="source AS" /></label>
+        <label>Dst AS <input type="number" name="dst_as" value="{{.Filters.Get "dst_as"}}" placeholder="dest AS" /></label>
+        <label>Src MAC <input type="text" name="src_mac" value="{{.Filters.Get "src_mac"}}" placeholder="e.g. 00:11:22:33:44:55" /></label>
+        <label>Dst MAC <input type="text" name="dst_mac" value="{{.Filters.Get "dst_mac"}}" placeholder="e.g. aa:bb:cc:dd:ee:ff" /></label>
       </div>
       <div class="filter-row">
-        <label>VLAN <input type="number" name="vlan" value="{{if .FilterVLAN}}{{.FilterVLAN}}{{end}}" min="0" max="4095" placeholder="VLAN ID" /></label>
-        <label>EtherType <input type="text" name="ether_type" value="{{if .FilterEtherType}}0x{{printf "%04x" .FilterEtherType}}{{end}}" placeholder="e.g. 0x0800" /></label>
-        <label>Exporter <input type="text" name="exporter" value="{{.FilterExporter}}" placeholder="e.g. 192.168.1.1" /></label>
+        <label>VLAN <input type="number" name="vlan" value="{{.Filters.Get "vlan"}}" min="0" max="4095" placeholder="VLAN ID" /></label>
+        <label>EtherType <input type="text" name="ether_type" value="{{.Filters.Get "ether_type"}}" placeholder="e.g. 0x0800" /></label>
+        <label>Exporter <input type="text" name="exporter" value="{{.Filters.Get "exporter"}}" placeholder="e.g. 192.168.1.1" /></label>
       </div>
       <div class="filter-row">
-        <label>RTT Min <input type="number" name="rtt_min" value="{{if .FilterRTTMin}}{{.FilterRTTMin}}{{end}}" placeholder="μs" /></label>
-        <label>RTT Max <input type="number" name="rtt_max" value="{{if .FilterRTTMax}}{{.FilterRTTMax}}{{end}}" placeholder="μs" /></label>
-        <label>Retrans Min <input type="number" name="retrans_min" value="{{if .FilterRetransMin}}{{.FilterRetransMin}}{{end}}" /></label>
-        <label>OOO Min <input type="number" name="ooo_min" value="{{if .FilterOOOMin}}{{.FilterOOOMin}}{{end}}" /></label>
+        <label>RTT Min <input type="number" name="rtt_min" value="{{.Filters.Get "rtt_min"}}" placeholder="μs" /></label>
+        <label>RTT Max <input type="number" name="rtt_max" value="{{.Filters.Get "rtt_max"}}" placeholder="μs" /></label>
+        <label>Retrans Min <input type="number" name="retrans_min" value="{{.Filters.Get "retrans_min"}}" /></label>
+        <label>OOO Min <input type="number" name="ooo_min" value="{{.Filters.Get "ooo_min"}}" /></label>
       </div>
       <div class="filter-row">
-        <label>Loss Min <input type="number" name="loss_min" value="{{if .FilterLossMin}}{{.FilterLossMin}}{{end}}" /></label>
-        <label>Jitter Min <input type="number" name="jitter_min" value="{{if .FilterJitterMin}}{{.FilterJitterMin}}{{end}}" placeholder="μs" /></label>
-        <label>Jitter Max <input type="number" name="jitter_max" value="{{if .FilterJitterMax}}{{.FilterJitterMax}}{{end}}" placeholder="μs" /></label>
-        <label>MOS Min <input type="number" name="mos_min" value="{{if .FilterMOSMin}}{{printf "%.2f" .FilterMOSMin}}{{end}}" step="0.01" min="1" max="4.41" /></label>
+        <label>Loss Min <input type="number" name="loss_min" value="{{.Filters.Get "loss_min"}}" /></label>
+        <label>Jitter Min <input type="number" name="jitter_min" value="{{.Filters.Get "jitter_min"}}" placeholder="μs" /></label>
+        <label>Jitter Max <input type="number" name="jitter_max" value="{{.Filters.Get "jitter_max"}}" placeholder="μs" /></label>
+        <label>MOS Min <input type="number" name="mos_min" value="{{.Filters.Get "mos_min"}}" step="0.01" min="1" max="4.41" /></label>
       </div>
     </details>
   </div>
 </form>
 
-{{if .FilterPresetErr}}
-<div class="alert alert-info">{{.FilterPresetErr}}</div>
+{{if .FilterErr}}
+<div class="alert alert-error" role="alert">{{.FilterErr}}</div>
+{{end}}
+{{if .Notice.Text}}
+<div class="alert {{if .Notice.Error}}alert-error{{else}}alert-info{{end}}" role="status">{{.Notice.Text}}</div>
 {{end}}
 
 <div class="filter-presets">
   <details>
     <summary><strong>📋 Filter Presets</strong></summary>
     <div class="filter-presets-content">
-      {{if .FilterPresets}}
+      {{if .Presets}}
       <div>
         <strong>Saved Presets:</strong>
-        {{range .FilterPresets}}
-        <span class="filter-presets-content span">
+        {{range .Presets}}
+        <span class="preset-item">
           <a href="/flows/filter-preset/load?name={{urlquery .Name}}" class="btn btn-sm preset-btn">{{.Name}}</a>
           <form action="/flows/filter-preset/delete" method="post" class="preset-form">
             {{csrfToken}}
             <input type="hidden" name="name" value="{{.Name}}" />
-            <button type="submit" class="btn btn-sm btn-danger preset-delete-btn" onclick="return confirm('Delete preset {{.Name}}?')">×</button>
+            <button type="submit" class="btn btn-sm btn-danger preset-delete-btn" onclick="return confirm('Delete preset {{.Name}}?')" aria-label="Delete preset {{.Name}}">×</button>
           </form>
           {{if .Description}}<small title="{{.Description}}"> ({{.Description}})</small>{{end}}
         </span>
@@ -180,12 +183,12 @@
       {{end}}
       <form action="/flows/filter-preset/save" method="post" class="save-preset-form">
         {{csrfToken}}
-        <label>
-          <strong>Save Current:</strong>
-          <input type="text" name="name" placeholder="Name" required style="width: 120px;" />
-          <input type="text" name="description" placeholder="Description" style="width: 200px; margin-left: 0.5em;" />
-          <button type="submit" class="btn btn-sm">Save</button>
-        </label>
+        {{range $name, $values := .Filters}}<input type="hidden" name="{{$name}}" value="{{index $values 0}}" />
+        {{end}}
+        <strong>Save current filters:</strong>
+        <input type="text" name="name" placeholder="Name" aria-label="Preset name" maxlength="200" required style="width: 120px;" />
+        <input type="text" name="description" placeholder="Description" aria-label="Preset description" maxlength="200" style="width: 200px; margin-left: 0.5em;" />
+        <button type="submit" class="btn btn-sm"{{if not .FilterQuery}} disabled title="Apply a filter first"{{end}}>Save</button>
       </form>
     </div>
   </details>
@@ -193,8 +196,8 @@
 
 <p class="flow-summary">Showing page {{.Page}} of {{.TotalPages}} ({{.TotalFlows}} flows)</p>
 <div class="export-buttons">
-  <a href="/flows/export?format=csv{{if .FilterSrcIP}}&amp;src_ip={{urlquery .FilterSrcIP}}{{end}}{{if .FilterDstIP}}&amp;dst_ip={{urlquery .FilterDstIP}}{{end}}{{if .FilterPort}}&amp;port={{urlquery .FilterPort}}{{end}}{{if .FilterProtocol}}&amp;protocol={{urlquery .FilterProtocol}}{{end}}{{if .FilterIP}}&amp;ip={{urlquery .FilterIP}}{{end}}{{if .FilterAppProto}}&amp;app_proto={{urlquery .FilterAppProto}}{{end}}{{if .FilterAppCat}}&amp;app_cat={{urlquery .FilterAppCat}}{{end}}{{if .FilterStart}}&amp;start={{urlquery .FilterStart}}{{end}}{{if .FilterEnd}}&amp;end={{urlquery .FilterEnd}}{{end}}{{if .FilterBytesMin}}&amp;bytes_min={{.FilterBytesMin}}{{end}}{{if .FilterBytesMax}}&amp;bytes_max={{.FilterBytesMax}}{{end}}" class="btn btn-sm">⬇ CSV</a>
-  <a href="/flows/export?format=json{{if .FilterSrcIP}}&amp;src_ip={{urlquery .FilterSrcIP}}{{end}}{{if .FilterDstIP}}&amp;dst_ip={{urlquery .FilterDstIP}}{{end}}{{if .FilterPort}}&amp;port={{urlquery .FilterPort}}{{end}}{{if .FilterProtocol}}&amp;protocol={{urlquery .FilterProtocol}}{{end}}{{if .FilterIP}}&amp;ip={{urlquery .FilterIP}}{{end}}{{if .FilterAppProto}}&amp;app_proto={{urlquery .FilterAppProto}}{{end}}{{if .FilterAppCat}}&amp;app_cat={{urlquery .FilterAppCat}}{{end}}{{if .FilterStart}}&amp;start={{urlquery .FilterStart}}{{end}}{{if .FilterEnd}}&amp;end={{urlquery .FilterEnd}}{{end}}{{if .FilterBytesMin}}&amp;bytes_min={{.FilterBytesMin}}{{end}}{{if .FilterBytesMax}}&amp;bytes_max={{.FilterBytesMax}}{{end}}" class="btn btn-sm">⬇ JSON</a>
+  <a href="/flows/export?format=csv{{with .FilterQuery}}&amp;{{.}}{{end}}" class="btn btn-sm">⬇ CSV</a>
+  <a href="/flows/export?format=json{{with .FilterQuery}}&amp;{{.}}{{end}}" class="btn btn-sm">⬇ JSON</a>
 </div>
 
 {{if .Flows}}
@@ -203,7 +206,7 @@
   <table class="flows-table sortable">
     <thead>
       <tr>
-        <th class="toggleable-col" data-col="time">Time</th>
+        <th class="toggleable-col" data-col="time" title="Time (UTC)">Time</th>
         <th class="toggleable-col" data-col="src">Source</th>
         <th class="toggleable-col" data-col="srcport">Src Port</th>
         <th class="toggleable-col" data-col="srccountry">Src Country</th>
@@ -335,17 +338,17 @@
 
 <div class="pagination">
   {{if .HasPrev}}
-  <a href="/flows?page={{sub .Page 1}}{{if .FilterIP}}&amp;ip={{urlquery .FilterIP}}{{end}}{{if .FilterSrcIP}}&amp;src_ip={{urlquery .FilterSrcIP}}{{end}}{{if .FilterDstIP}}&amp;dst_ip={{urlquery .FilterDstIP}}{{end}}{{if .FilterPort}}&amp;port={{urlquery .FilterPort}}{{end}}{{if .FilterProtocol}}&amp;protocol={{urlquery .FilterProtocol}}{{end}}">&#171; Prev</a>
+  <a href="/flows?page={{sub .Page 1}}{{with .FilterQuery}}&amp;{{.}}{{end}}">&#171; Prev</a>
   {{end}}
   {{range pageWindow $.Page $.TotalPages}}
     {{if eq . $.Page}}
       <span class="page-current">{{.}}</span>
     {{else}}
-      <a href="/flows?page={{.}}{{if $.FilterIP}}&amp;ip={{urlquery $.FilterIP}}{{end}}{{if $.FilterSrcIP}}&amp;src_ip={{urlquery $.FilterSrcIP}}{{end}}{{if $.FilterDstIP}}&amp;dst_ip={{urlquery $.FilterDstIP}}{{end}}{{if $.FilterPort}}&amp;port={{urlquery $.FilterPort}}{{end}}{{if $.FilterProtocol}}&amp;protocol={{urlquery $.FilterProtocol}}{{end}}">{{.}}</a>
+      <a href="/flows?page={{.}}{{with $.FilterQuery}}&amp;{{.}}{{end}}">{{.}}</a>
     {{end}}
   {{end}}
   {{if .HasNext}}
-  <a href="/flows?page={{add .Page 1}}{{if .FilterIP}}&amp;ip={{urlquery .FilterIP}}{{end}}{{if .FilterSrcIP}}&amp;src_ip={{urlquery .FilterSrcIP}}{{end}}{{if .FilterDstIP}}&amp;dst_ip={{urlquery .FilterDstIP}}{{end}}{{if .FilterPort}}&amp;port={{urlquery .FilterPort}}{{end}}{{if .FilterProtocol}}&amp;protocol={{urlquery .FilterProtocol}}{{end}}">Next &#187;</a>
+  <a href="/flows?page={{add .Page 1}}{{with .FilterQuery}}&amp;{{.}}{{end}}">Next &#187;</a>
   {{end}}
 </div>
 {{else}}

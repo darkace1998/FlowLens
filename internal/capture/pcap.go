@@ -48,7 +48,7 @@ type PcapWriter struct {
 
 // NewPcapWriter creates a PCAP writer that stores files in dir with the given prefix.
 func NewPcapWriter(dir, prefix string, snapLen uint32, maxSizeMB, maxFiles int) (*PcapWriter, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0750); err != nil {
 		return nil, fmt.Errorf("pcap: create dir: %w", err)
 	}
 
@@ -70,15 +70,17 @@ func (pw *PcapWriter) openNewFile() error {
 	}
 	if pw.file != nil {
 		_ = pw.file.Close() // nolint:errcheck // error ignored on rotation
+		pw.file = nil       // if opening fails below, the next write retries
 	}
 
 	// Nanosecond resolution so two rotations in the same second get distinct
-	// file names (os.Create would otherwise truncate the previous file).
+	// file names.
 	ts := time.Now().Format("20060102-150405.000000000")
 	name := fmt.Sprintf("%s_%s.pcap", pw.prefix, ts)
 	path := filepath.Join(pw.dir, name)
 
-	f, err := os.Create(path)
+	// Captured traffic is sensitive: keep it readable by the owner only.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("pcap: create file: %w", err)
 	}
@@ -257,6 +259,14 @@ const pcapMagicNanoBE = 0x4d3cb2a1
 // pcapngMagic is the pcapng Section Header Block type.
 const pcapngMagic = 0x0a0d0d0a
 
+// maxPcapFlows caps how many packets are imported from one file. Every packet
+// becomes a flow record in memory, many times its size on disk.
+const maxPcapFlows = 500_000
+
+// ErrPcapTruncated is returned together with the flows read so far when a file
+// holds more packets than can be imported.
+var ErrPcapTruncated = fmt.Errorf("pcap: file has more than %d packets, the rest was not imported", maxPcapFlows)
+
 // ReadPcapFlows reads a PCAP file and decodes each Ethernet frame into a
 // model.Flow using the same decoder as live packet capture. It returns the
 // decoded flows and any error encountered during reading.
@@ -305,6 +315,7 @@ func ReadPcapFlows(r io.Reader) ([]model.Flow, error) {
 	const pcapMaxCapturedLen = 65535
 
 	var phdr [16]byte
+	buf := make([]byte, pcapMaxCapturedLen) // reused; the decoder copies what it keeps
 	for {
 		// Read packet record header (16 bytes).
 		if _, err := io.ReadFull(br, phdr[:]); err != nil {
@@ -331,12 +342,15 @@ func ReadPcapFlows(r io.Reader) ([]model.Flow, error) {
 		}
 
 		// Read packet data.
-		pktData := make([]byte, capturedLen)
+		pktData := buf[:capturedLen]
 		if _, err := io.ReadFull(br, pktData); err != nil {
 			return flows, fmt.Errorf("pcap: read packet data: %w", err)
 		}
 
 		if f, ok := decodeEthernet(pktData, ts); ok {
+			if len(flows) >= maxPcapFlows {
+				return flows, ErrPcapTruncated
+			}
 			flows = append(flows, f)
 		}
 	}

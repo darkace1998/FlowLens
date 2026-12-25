@@ -50,6 +50,8 @@ Data model center: `internal/model/flow.go` is the shared contract across decode
 ## Key conventions in this repo
 
 - **Decoder output convention:** protocol decoders call `f.Classify()` before appending flows (`internal/collector/*`), so app/category/throughput fields are populated at ingest time.
+- **Raw headers:** sFlow and packet capture decode Ethernet/IP/TCP/UDP headers through `internal/packet`; do not add another parser.
+- **Flow filters:** `/flows`, its export and `/api/flows` share `newFlowFilter` in `internal/web/filters.go`; add new filter parameters there.
 - **Variable-length counter parsing:** decoders use `readUintN` for flow counter fields instead of assuming fixed widths.
 - **Ring vs SQLite responsibility split:** do not move dashboard/flows/hosts/session queries to SQLite; only report-style historical aggregations should use `SQLiteStore` query methods.
 - **Advisory identity rule:** advisory lifecycle in `analysis.Engine` is keyed by `Advisory.Title`. New analyzer titles must be stable/deterministic so resolution tracking works correctly.

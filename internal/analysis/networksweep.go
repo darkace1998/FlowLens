@@ -92,7 +92,7 @@ func (NetworkSweepDetector) Analyze(store storage.Storage, cfg config.AnalysisCo
 
 	now := time.Now()
 	advisories := make([]Advisory, 0, len(results))
-	windowStr := formatWindowShort(window)
+	windowStr := model.FormatDurationShort(window)
 
 	for _, r := range results {
 		sev := WARNING
@@ -102,7 +102,7 @@ func (NetworkSweepDetector) Analyze(store storage.Storage, cfg config.AnalysisCo
 
 		desc := fmt.Sprintf(
 			"Host %s contacted %d unique IP addresses in %s "+
-				"(%s bytes, %s packets). This pattern strongly suggests a network sweep, worm propagation, or aggressive crawling.",
+				"(%s, %s packets). This pattern strongly suggests a network sweep, worm propagation, or aggressive crawling.",
 			r.src, r.targetCount, windowStr,
 			util.FormatBytes(r.bytes), util.FormatCount(r.packets),
 		)

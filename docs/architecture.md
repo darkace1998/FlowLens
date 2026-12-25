@@ -29,11 +29,12 @@ Advisories
 | Component | Package | Responsibility |
 |---|---|---|
 | Collector | `internal/collector/` | UDP listeners, NetFlow/IPFIX/sFlow decoders, per-source rate limiting |
+| Packet | `internal/packet/` | Shared Ethernet/VLAN/IP/TCP/UDP header decoder used by sFlow and capture |
 | Model | `internal/model/` | Unified flow model and protocol helpers |
 | Storage | `internal/storage/` | Hot ring buffer + warm SQLite persistence with retention pruning |
 | Analysis | `internal/analysis/` | Advisory engine and analyzer modules |
 | Web | `internal/web/` | HTTP server, templates, JSON API, middleware chain |
-| Config | `internal/config/` | YAML configuration loading and defaults |
+| Config | `internal/config/` | YAML configuration loading, defaults and validation |
 | Capture | `internal/capture/` | Raw capture and PCAP ingestion |
 | GeoIP | `internal/geo/` | Built-in + CSV geolocation support |
 | Logging | `internal/logging/` | Structured logging |

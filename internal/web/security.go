@@ -7,9 +7,13 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/darkace1998/FlowLens/internal/logging"
 )
 
 // --- HTTP Basic Authentication middleware ---
@@ -155,14 +159,24 @@ func (m *csrfManager) csrfProtect(next http.HandlerFunc) http.HandlerFunc {
 
 // --- Security Headers middleware ---
 
+// mapTileOrigin serves the background tiles of the geo map.
+const mapTileOrigin = "https://tile.openstreetmap.org"
+
+// contentSecurityPolicy returns the CSP header value. imgOrigin is an additional
+// origin images may be loaded from, or empty.
+func contentSecurityPolicy(imgOrigin string) string {
+	imgSrc := strings.TrimSpace("'self' data: " + imgOrigin)
+	return "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src " +
+		imgSrc + "; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+}
+
 // securityHeadersMiddleware adds a Content-Security-Policy header and other security headers to every response.
 // Note: 'unsafe-inline' is required for existing inline scripts (dark mode toggle,
 // Chart.js init) and inline styles in templates. A future improvement would be to
 // refactor these to external files or use nonce-based CSP.
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy",
-			"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy(""))
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -191,6 +205,29 @@ func exemptHealthz(authed http.Handler, mux *http.ServeMux) http.Handler {
 // requestTimeout adds a context deadline to each request. If the handler
 // does not complete within the timeout, the client receives a 503 Service
 // Unavailable response. This prevents hung requests from slow storage queries.
+//
+// PCAP transfers are exempt: they legitimately take longer, and TimeoutHandler
+// would hold a whole download in memory. They call allowLongTransfer instead.
 func requestTimeout(next http.Handler, timeout time.Duration) http.Handler {
-	return http.TimeoutHandler(next, timeout, "Request timed out")
+	limited := http.TimeoutHandler(next, timeout, "Request timed out")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/capture/download", "/pcap/import":
+			next.ServeHTTP(w, r)
+		default:
+			limited.ServeHTTP(w, r)
+		}
+	})
+}
+
+// transferTimeout is the time limit for PCAP uploads and downloads.
+const transferTimeout = 30 * time.Minute
+
+// allowLongTransfer replaces the server's read and write timeouts for one request.
+func allowLongTransfer(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(transferTimeout)
+	if err := errors.Join(rc.SetReadDeadline(deadline), rc.SetWriteDeadline(deadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		logging.Default().Warn("Failed to extend transfer deadline: %v", err)
+	}
 }

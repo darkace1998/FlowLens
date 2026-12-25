@@ -5,10 +5,10 @@
 <p class="flow-summary">Generate custom reports on historical flow data with aggregation, trends, and export.</p>
 
 <form class="filter-bar report-form" method="get" action="/reports">
-  <label>Start
+  <label>Start (UTC)
     <input type="datetime-local" name="start" value="{{.StartTime}}" />
   </label>
-  <label>End
+  <label>End (UTC)
     <input type="datetime-local" name="end" value="{{.EndTime}}" />
   </label>
   <label>Group By
@@ -34,7 +34,7 @@
 </form>
 
 {{if .Error}}
-<div class="panel" style="border-left: 4px solid #d73a49; margin-bottom:1rem;">
+<div class="alert alert-error" role="alert">
   <strong>Error:</strong> {{.Error}}
 </div>
 {{end}}
@@ -61,12 +61,12 @@
 
 {{if .TimeSeries}}
 <div class="panel">
-  <h2>Traffic Trend</h2>
+  <h2>Traffic Trend ({{.Metric}})</h2>
   <div class="trend-chart">
     <div class="trend-bars">
       {{range .TimeSeries}}
-      <div class="trend-bar-wrap" title="{{.Bucket}} — {{formatBytes .TotalBytes}}">
-        <div class="trend-bar" style="height: {{pctOf .TotalBytes $.TotalBytes}}%"></div>
+      <div class="trend-bar-wrap" title="{{.Bucket}} UTC — {{$.FormatMetric ($.PointMetric .)}}">
+        <div class="trend-bar" style="height: {{pctOf ($.PointMetric .) $.MetricPeak}}%"></div>
       </div>
       {{end}}
     </div>
@@ -84,13 +84,14 @@
 <div class="panel">
   <h2>Aggregated Results</h2>
   <div class="report-export">
-    <a href="/reports/export?start={{.StartTime}}&amp;end={{.EndTime}}&amp;group_by={{.GroupBy}}&amp;format=csv" class="btn-export">Export CSV</a>
-    <a href="/reports/export?start={{.StartTime}}&amp;end={{.EndTime}}&amp;group_by={{.GroupBy}}&amp;format=json" class="btn-export">Export JSON</a>
+    <a href="/reports/export?start={{.StartTime}}&amp;end={{.EndTime}}&amp;group_by={{.GroupBy}}&amp;metric={{.Metric}}&amp;format=csv" class="btn-export">Export CSV</a>
+    <a href="/reports/export?start={{.StartTime}}&amp;end={{.EndTime}}&amp;group_by={{.GroupBy}}&amp;metric={{.Metric}}&amp;format=json" class="btn-export">Export JSON</a>
   </div>
+  <div class="table-responsive">
   <table class="flows-table sortable">
     <thead>
       <tr>
-        <th>{{.GroupBy}}</th>
+        <th>{{.GroupLabel}}</th>
         <th>Bytes</th>
         <th>Packets</th>
         <th>Flows</th>
@@ -107,13 +108,17 @@
         <td>{{.FlowCount}}</td>
         <td>{{formatBytes (uint64 .AvgBytes)}}</td>
         <td>
-          <span class="bar-bg"><span class="bar-fill report" style="width: {{pctOf .TotalBytes $.TotalBytes}}%"></span></span>
-          {{pctOf .TotalBytes $.TotalBytes}}%
+          <span class="bar-bg"><span class="bar-fill report" style="width: {{pctOf ($.MetricOf .) $.MetricTotal}}%"></span></span>
+          {{pctOf ($.MetricOf .) $.MetricTotal}}%
         </td>
       </tr>
       {{end}}
     </tbody>
   </table>
+  </div>
+  {{if ge (len .Rows) 100}}<p class="flow-summary">Showing the top 100 groups by {{.Metric}}. Totals and shares refer to these groups.</p>{{end}}
 </div>
+{{else if .Submitted}}
+<p class="empty">No flows were recorded in this time range.</p>
 {{end}}
 {{end}}

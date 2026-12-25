@@ -25,8 +25,9 @@ type FlowService interface {
 // ReportService abstracts report/query access for handlers that need
 // SQL-backed historical queries.
 type ReportService interface {
-	// QueryReport runs an aggregate report query.
-	QueryReport(start, end time.Time, groupBy string) ([]storage.ReportRow, error)
+	// QueryReport runs an aggregate report query. metric ("bytes", "packets" or
+	// "flows") decides which groups rank highest.
+	QueryReport(start, end time.Time, groupBy, metric string) ([]storage.ReportRow, error)
 
 	// QueryTimeSeries returns time-bucketed flow counts.
 	QueryTimeSeries(start, end time.Time, bucketSec int) ([]storage.TimeSeriesPoint, error)
@@ -54,8 +55,8 @@ type defaultReportService struct {
 	sql *storage.SQLiteStore
 }
 
-func (s *defaultReportService) QueryReport(start, end time.Time, groupBy string) ([]storage.ReportRow, error) {
-	return s.sql.QueryReport(start, end, groupBy)
+func (s *defaultReportService) QueryReport(start, end time.Time, groupBy, metric string) ([]storage.ReportRow, error) {
+	return s.sql.QueryReport(start, end, groupBy, metric)
 }
 
 func (s *defaultReportService) QueryTimeSeries(start, end time.Time, bucketSec int) ([]storage.TimeSeriesPoint, error) {

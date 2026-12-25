@@ -19,6 +19,9 @@ type BeaconingDetector struct{}
 
 func (BeaconingDetector) Name() string { return "Beaconing Detector" }
 
+// continuationGap is the largest pause between two records of one connection.
+const continuationGap = 5 * time.Second
+
 // Analyze returns advisories about periodic beaconing activity.
 func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig) []Advisory {
 	flows, err := store.Recent(queryWindow(cfg), 0)
@@ -30,6 +33,12 @@ func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 		return nil
 	}
 
+	// segment is one exported flow record.
+	type segment struct {
+		end      time.Time
+		duration time.Duration
+		srcPort  uint16
+	}
 	type flowKey struct {
 		srcIP   [16]byte
 		dstIP   string
@@ -38,19 +47,7 @@ func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 	}
 
 	// Group flows by source, destination, port, and protocol.
-	groups := make(map[flowKey][]time.Time)
-
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
+	groups := make(map[flowKey][]segment)
 
 	for _, f := range flows {
 		// Ignore ICMP, typically focus on TCP/UDP for beaconing
@@ -60,12 +57,12 @@ func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 
 		// Ignore very short flows if they are local, but we'll let everything through and filter by interval consistency.
 		key := flowKey{
-			srcIP:   to16(f.SrcAddr),
+			srcIP:   ipKey(f.SrcAddr),
 			dstIP:   model.SafeIPString(f.DstAddr),
 			dstPort: f.DstPort,
 			proto:   f.Protocol,
 		}
-		groups[key] = append(groups[key], f.Timestamp)
+		groups[key] = append(groups[key], segment{end: f.Timestamp, duration: f.Duration, srcPort: f.SrcPort})
 	}
 
 	type result struct {
@@ -79,14 +76,30 @@ func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 
 	var results []result
 
-	for key, timestamps := range groups {
-		if len(timestamps) < 10 { // Require at least 10 connections to establish periodicity
+	for key, segments := range groups {
+		if len(segments) < 10 { // Require at least 10 connections to establish periodicity
 			continue
 		}
 
-		sort.Slice(timestamps, func(i, j int) bool {
-			return timestamps[i].Before(timestamps[j])
+		sort.Slice(segments, func(i, j int) bool {
+			return segments[i].end.Before(segments[j].end)
 		})
+
+		// Exporters report a long-lived connection once per active timeout, which
+		// looks perfectly periodic. Count such a series as a single connection.
+		timestamps := make([]time.Time, 0, len(segments))
+		lastEnd := make(map[uint16]time.Time) // per source port
+		for _, s := range segments {
+			prev, seen := lastEnd[s.srcPort]
+			lastEnd[s.srcPort] = s.end
+			if seen && s.duration > 0 && !s.end.Add(-s.duration).After(prev.Add(continuationGap)) {
+				continue
+			}
+			timestamps = append(timestamps, s.end)
+		}
+		if len(timestamps) < 10 {
+			continue
+		}
 
 		// Group into bursts. If flows are within 5 seconds of each other, consider them part of the same burst.
 		var bursts []time.Time
@@ -172,7 +185,7 @@ func (BeaconingDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 		advisories = append(advisories, Advisory{
 			Severity:  sev,
 			Timestamp: now,
-			Title:     fmt.Sprintf("Beaconing Activity: %s → %s", srcStr, r.key.dstIP),
+			Title:     fmt.Sprintf("Beaconing Activity: %s → %s:%d/%s", srcStr, r.key.dstIP, r.key.dstPort, protoStr),
 			Description: fmt.Sprintf(
 				"%s established %d periodic %s connections to %s on port %d. "+
 					"The average interval is %s (CV: %.3f). This highly regular pattern is typical of malware C2 beaconing or automated telemetry.",

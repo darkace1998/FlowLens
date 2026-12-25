@@ -36,21 +36,21 @@ type APIFlow struct {
 	// NAT fields
 	NatSrcAddr string `json:"nat_src_addr,omitempty"`
 	NatDstAddr string `json:"nat_dst_addr,omitempty"`
-	NatSrcPort uint16  `json:"nat_src_port,omitempty"`
-	NatDstPort uint16  `json:"nat_dst_port,omitempty"`
+	NatSrcPort uint16 `json:"nat_src_port,omitempty"`
+	NatDstPort uint16 `json:"nat_dst_port,omitempty"`
 	// IPv6 fields
 	IPv6FlowLabel uint32 `json:"ipv6_flow_label,omitempty"`
 	// Network addressing fields
-	SrcMask    uint8 `json:"src_mask,omitempty"`
-	DstMask    uint8 `json:"dst_mask,omitempty"`
-	IsMulticast bool   `json:"is_multicast,omitempty"`
+	SrcMask     uint8 `json:"src_mask,omitempty"`
+	DstMask     uint8 `json:"dst_mask,omitempty"`
+	IsMulticast bool  `json:"is_multicast,omitempty"`
 	// ICMP fields
-	ICMPType uint8 `json:"icmp_type,omitempty"`
-	ICMPCode uint8 `json:"icmp_code,omitempty"`
+	ICMPType *uint8 `json:"icmp_type,omitempty"` // set for ICMP only; 0 is a valid type
+	ICMPCode *uint8 `json:"icmp_code,omitempty"`
 	// IP header fields
-	IPTotalLength uint16 `json:"ip_total_length,omitempty"`
-	IPHeaderLength uint8 `json:"ip_header_length,omitempty"`
-	TTL        uint8 `json:"ttl,omitempty"`
+	IPTotalLength  uint16 `json:"ip_total_length,omitempty"`
+	IPHeaderLength uint8  `json:"ip_header_length,omitempty"`
+	TTL            uint8  `json:"ttl,omitempty"`
 	// UDP fields
 	UDPLength uint16 `json:"udp_length,omitempty"`
 	// IGMP fields
@@ -58,9 +58,9 @@ type APIFlow struct {
 	// Routing fields
 	Gateway string `json:"gateway,omitempty"`
 	// Timing fields
-	SysInitTime time.Time `json:"sys_init_time,omitempty"`
+	SysInitTime time.Time `json:"sys_init_time,omitzero"`
 	// TCP details
-	TCPAckNum    uint32 `json:"tcp_ack_num,omitempty"`
+	TCPAckNum     uint32 `json:"tcp_ack_num,omitempty"`
 	TCPWindowSize uint16 `json:"tcp_window_size,omitempty"`
 }
 
@@ -239,7 +239,11 @@ func (s *Server) handleAPIFlows(w http.ResponseWriter, r *http.Request) {
 		pageSize = 50
 	}
 
-	ff := flowFiltersFromQuery(r.URL.Query())
+	ff := newFlowFilter(r.URL.Query(), s.fullCfg.Collector.InterfaceNames)
+	if msg := ff.errorMessage(); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	}
 
 	recentWindow := s.fullCfg.Storage.RingBufferDuration
 	if recentWindow <= 0 {
@@ -272,18 +276,12 @@ func (s *Server) handleAPIFlows(w http.ResponseWriter, r *http.Request) {
 
 	flows := make([]APIFlow, 0, end-start)
 	for _, f := range filtered[start:end] {
-		appProto := f.AppProto
-		appCat := f.AppCat
-		if appProto == "" {
-			appProto = model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-			appCat = model.AppCategory(appProto)
+		appProto, appCat := flowApp(&f)
+		var icmpType, icmpCode *uint8
+		if isICMP(f.Protocol) {
+			icmpType, icmpCode = &f.ICMPType, &f.ICMPCode
 		}
-		// Format Gateway for API
-		gateway := model.SafeIPString(f.Gateway)
-		if gateway == "0.0.0.0" {
-			gateway = ""
-		}
-		
+
 		flows = append(flows, APIFlow{
 			Timestamp:   f.Timestamp,
 			SrcAddr:     model.SafeIPString(f.SrcAddr),
@@ -297,33 +295,33 @@ func (s *Server) handleAPIFlows(w http.ResponseWriter, r *http.Request) {
 			AppProto:    appProto,
 			AppCategory: appCat,
 			// NAT fields
-			NatSrcAddr: model.SafeIPString(f.NatSrcAddr),
-			NatDstAddr: model.SafeIPString(f.NatDstAddr),
+			NatSrcAddr: optionalIP(f.NatSrcAddr, ""),
+			NatDstAddr: optionalIP(f.NatDstAddr, ""),
 			NatSrcPort: f.NatSrcPort,
 			NatDstPort: f.NatDstPort,
 			// IPv6 fields
 			IPv6FlowLabel: f.IPv6FlowLabel,
 			// Network addressing fields
-			SrcMask:    f.SrcMask,
-			DstMask:    f.DstMask,
+			SrcMask:     f.SrcMask,
+			DstMask:     f.DstMask,
 			IsMulticast: f.IsMulticast,
 			// ICMP fields
-			ICMPType: f.ICMPType,
-			ICMPCode: f.ICMPCode,
+			ICMPType: icmpType,
+			ICMPCode: icmpCode,
 			// IP header fields
-			IPTotalLength: f.IPTotalLength,
+			IPTotalLength:  f.IPTotalLength,
 			IPHeaderLength: f.IPHeaderLength,
-			TTL:        f.TTL,
+			TTL:            f.TTL,
 			// UDP fields
 			UDPLength: f.UDPLength,
 			// IGMP fields
 			IGMPType: f.IGMPType,
 			// Routing fields
-			Gateway: gateway,
+			Gateway: optionalIP(f.Gateway, ""),
 			// Timing fields
 			SysInitTime: f.SysInitTime,
 			// TCP details
-			TCPAckNum:    f.TCPAckNum,
+			TCPAckNum:     f.TCPAckNum,
 			TCPWindowSize: f.TCPWindowSize,
 		})
 	}
@@ -384,102 +382,28 @@ func (s *Server) handleAPISessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Aggregate bidirectional sessions using the same logic as handleSessions.
-	type sessKey struct {
-		lo, hi         string
-		loPort, hiPort uint16
-		proto          uint8
-	}
-	type sessAgg struct {
-		srcAddr, dstAddr   string
-		srcPort, dstPort   uint16
-		proto              uint8
-		bytes, packets     uint64
-		flowCount          int
-		first, last        time.Time
-		retrans, ooo, loss uint32
-		appProto           string
-		tcpFlags           uint8
-	}
-
-	agg := make(map[sessKey]*sessAgg)
-
-	for _, f := range all {
-		src := model.SafeIPString(f.SrcAddr)
-		dst := model.SafeIPString(f.DstAddr)
-		lo, hi := src, dst
-		loPort, hiPort := f.SrcPort, f.DstPort
-		if lo > hi || (lo == hi && loPort > hiPort) {
-			lo, hi = hi, lo
-			loPort, hiPort = hiPort, loPort
-		}
-		k := sessKey{lo: lo, hi: hi, loPort: loPort, hiPort: hiPort, proto: f.Protocol}
-
-		if a, ok := agg[k]; ok {
-			a.bytes += f.Bytes
-			a.packets += f.Packets
-			a.flowCount++
-			a.retrans += f.Retransmissions
-			a.ooo += f.OutOfOrder
-			a.loss += f.PacketLoss
-			a.tcpFlags |= f.TCPFlags
-			flowStart := f.Timestamp
-			if f.Duration > 0 {
-				flowStart = f.Timestamp.Add(-f.Duration)
-			}
-			if flowStart.Before(a.first) {
-				a.first = flowStart
-			}
-			if f.Timestamp.After(a.last) {
-				a.last = f.Timestamp
-			}
-		} else {
-			flowStart := f.Timestamp
-			if f.Duration > 0 {
-				flowStart = f.Timestamp.Add(-f.Duration)
-			}
-			agg[k] = &sessAgg{
-				srcAddr: src, dstAddr: dst,
-				srcPort: f.SrcPort, dstPort: f.DstPort,
-				proto: f.Protocol, bytes: f.Bytes, packets: f.Packets,
-				flowCount: 1, first: flowStart, last: f.Timestamp,
-				retrans: f.Retransmissions, ooo: f.OutOfOrder, loss: f.PacketLoss,
-				appProto: model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort),
-				tcpFlags: f.TCPFlags,
-			}
-		}
-	}
-
-	sessions := make([]APISession, 0, len(agg))
-	var totalBytes, totalPackets uint64
-
-	for _, a := range agg {
-		dur := a.last.Sub(a.first)
-		var thru string
-		if dur > 0 {
-			thru = formatBPS(a.bytes, dur)
-		}
+	entries, totalBytes, totalPackets := buildSessions(all)
+	sessions := make([]APISession, 0, len(entries))
+	for _, e := range entries {
 		sessions = append(sessions, APISession{
-			SrcAddr:    a.srcAddr,
-			DstAddr:    a.dstAddr,
-			SrcPort:    a.srcPort,
-			DstPort:    a.dstPort,
-			Protocol:   model.ProtocolName(a.proto),
-			Bytes:      a.bytes,
-			Packets:    a.packets,
-			FlowCount:  a.flowCount,
-			FirstSeen:  a.first,
-			LastSeen:   a.last,
-			Duration:   formatUptime(dur),
-			Throughput: thru,
-			AppProto:   a.appProto,
-			Retrans:    a.retrans,
-			OOO:        a.ooo,
-			Loss:       a.loss,
-			TCPFlags:   model.FormatTCPFlags(a.tcpFlags),
+			SrcAddr:    e.SrcAddr,
+			DstAddr:    e.DstAddr,
+			SrcPort:    e.SrcPort,
+			DstPort:    e.DstPort,
+			Protocol:   e.Protocol,
+			Bytes:      e.Bytes,
+			Packets:    e.Packets,
+			FlowCount:  e.FlowCount,
+			FirstSeen:  e.FirstSeen,
+			LastSeen:   e.LastSeen,
+			Duration:   e.Duration,
+			Throughput: e.Throughput,
+			AppProto:   e.AppProto,
+			Retrans:    e.Retrans,
+			OOO:        e.OOO,
+			Loss:       e.Loss,
+			TCPFlags:   e.TCPFlags,
 		})
-		totalBytes += a.bytes
-		totalPackets += a.packets
 	}
 
 	writeJSON(w, http.StatusOK, APISessionsResponse{
@@ -588,10 +512,7 @@ func (s *Server) handleAPIExporters(w http.ResponseWriter, r *http.Request) {
 
 	for _, f := range flows {
 		totalBytes += f.Bytes
-		ip := model.SafeIPString(f.ExporterIP)
-		if ip == "" || ip == "<nil>" {
-			ip = "unknown"
-		}
+		ip := optionalIP(f.ExporterIP, "unknown")
 		if a, ok := aggMap[ip]; ok {
 			a.bytes += f.Bytes
 			a.packets += f.Packets
@@ -620,7 +541,7 @@ func (s *Server) handleAPIExporters(w http.ResponseWriter, r *http.Request) {
 		var topProto uint8
 		var maxCount int
 		for proto, count := range a.protoCount {
-			if count > maxCount {
+			if count > maxCount || (count == maxCount && proto < topProto) {
 				topProto = proto
 				maxCount = count
 			}

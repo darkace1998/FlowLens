@@ -23,6 +23,7 @@ go build -ldflags="-s -w -X main.Version=$(git describe --tags --always --dirty)
 ```bash
 ./flowlens
 ./flowlens configs/flowlens.yaml
+./flowlens -version
 ```
 
 ## Test

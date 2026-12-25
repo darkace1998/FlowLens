@@ -123,27 +123,6 @@ func TestEngine_AdvisoryHistory(t *testing.T) {
 	}
 }
 
-func TestFormatWindowShort(t *testing.T) {
-	tests := []struct {
-		d        time.Duration
-		expected string
-	}{
-		{500 * time.Millisecond, "500ms"},
-		{2*time.Hour + 30*time.Minute, "2h 30m"},
-		{2 * time.Hour, "2h"},
-		{5*time.Minute + 15*time.Second, "5m 15s"},
-		{5 * time.Minute, "5m"},
-		{45 * time.Second, "45s"},
-	}
-
-	for _, tc := range tests {
-		result := formatWindowShort(tc.d)
-		if result != tc.expected {
-			t.Errorf("formatWindowShort(%v) = %q, want %q", tc.d, result, tc.expected)
-		}
-	}
-}
-
 func TestQueryWindow(t *testing.T) {
 	// Test configured window
 	cfg := config.AnalysisConfig{QueryWindow: 5 * time.Minute}
@@ -175,18 +154,19 @@ func (m mockSpamAnalyzer) Analyze(store storage.Storage, cfg config.AnalysisConf
 }
 
 func TestEngine_MaxHistory(t *testing.T) {
-	rb := storage.NewRingBuffer(10)
-	cfg := defaultCfg()
-	cfg.Interval = 50 * time.Millisecond
+	engine := NewEngine(defaultCfg(), storage.NewRingBuffer(10), mockSpamAnalyzer{})
+	engine.runAll()
 
-	engine := NewEngine(cfg, rb, mockSpamAnalyzer{})
-	engine.Start()
-	time.Sleep(100 * time.Millisecond)
-	engine.Stop()
+	// Active advisories are never dropped, even beyond the history limit.
+	if got := len(engine.Advisories()); got != 150 {
+		t.Fatalf("got %d active advisories, want 150", got)
+	}
 
-	advisories := engine.Advisories()
-	if len(advisories) != maxAdvisoryHistory {
-		t.Errorf("expected history to be truncated to %d, got %d", maxAdvisoryHistory, len(advisories))
+	// Once resolved, they are trimmed to the limit.
+	engine.analyzers = nil
+	engine.runAll()
+	if got := len(engine.Advisories()); got != maxAdvisoryHistory {
+		t.Errorf("got %d resolved advisories, want %d", got, maxAdvisoryHistory)
 	}
 }
 

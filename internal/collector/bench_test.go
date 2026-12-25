@@ -31,7 +31,7 @@ func BenchmarkDecodeNetFlowV5_30Records(b *testing.B) {
 }
 
 func BenchmarkDecodeNetFlowV9(b *testing.B) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	fields := standardNFV9Fields()
@@ -53,7 +53,7 @@ func BenchmarkDecodeNetFlowV9(b *testing.B) {
 }
 
 func BenchmarkDecodeIPFIX(b *testing.B) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	fields := standardIPFIXFields()

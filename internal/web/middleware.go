@@ -21,6 +21,11 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap gives http.ResponseController access to the underlying writer.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 // requestLogging logs every HTTP request with method, path, status code, and duration.
 func requestLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +44,9 @@ func recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rv := recover(); rv != nil {
+				if rv == http.ErrAbortHandler { //nolint:errorlint // sentinel panic value, never wrapped
+					panic(rv) // the documented way to abort a response
+				}
 				logging.Default().Error("panic recovered: %v (request: %s %s)", rv, r.Method, r.URL.Path)
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}

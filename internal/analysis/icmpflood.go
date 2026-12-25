@@ -94,7 +94,7 @@ func (ICMPFloodDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 			Timestamp: now,
 			Title:     fmt.Sprintf("ICMP Flood Attack: %s", r.dstIP),
 			Description: fmt.Sprintf(
-				"%s received %s ICMP packets (%s bytes) from %d unique sources. "+
+				"%s received %s ICMP packets (%s) from %d unique sources. "+
 					"This strongly indicates an ICMP flood (ping flood) attack.",
 				r.dstIP, util.FormatCount(r.stats.packets), util.FormatBytes(r.stats.bytes), len(r.stats.sources),
 			),

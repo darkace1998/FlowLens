@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/tls"
 	"embed"
 	"html/template"
@@ -174,7 +175,8 @@ func NewServer(cfg config.WebConfig, ringBuf *storage.RingBuffer, sqlStore *stor
 }
 
 // Start begins listening and serving HTTP requests. It blocks until the server
-// is shut down or encounters a fatal error.
+// is shut down or encounters a fatal error, and returns http.ErrServerClosed
+// after Stop.
 func (s *Server) Start() error {
 	if s.cfg.TLSCert != "" && s.cfg.TLSKey != "" {
 		logging.Default().Info("Web server listening on %s (HTTPS)", s.cfg.Listen)
@@ -184,9 +186,15 @@ func (s *Server) Start() error {
 	return s.srv.ListenAndServe()
 }
 
-// Stop gracefully shuts down the web server.
+// Stop shuts down the web server. Requests in progress get a few seconds to
+// finish before their connections are closed.
 func (s *Server) Stop() error {
-	return s.srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.srv.Shutdown(ctx); err != nil {
+		return s.srv.Close()
+	}
+	return nil
 }
 
 // SetAboutInfo configures the information displayed on the About page.

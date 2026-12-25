@@ -50,18 +50,6 @@ func (MassEmailDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 
 	senders := make(map[sourceKey]*targetStats)
 
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
-
 	for _, f := range flows {
 		// Only consider TCP flows for SMTP.
 		if f.Protocol != 6 {
@@ -72,7 +60,7 @@ func (MassEmailDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 			continue
 		}
 
-		key := sourceKey{srcIP: to16(f.SrcAddr)}
+		key := sourceKey{srcIP: ipKey(f.SrcAddr)}
 		s, ok := senders[key]
 		if !ok {
 			s = &targetStats{
@@ -117,7 +105,7 @@ func (MassEmailDetector) Analyze(store storage.Storage, cfg config.AnalysisConfi
 
 	now := time.Now()
 	advisories := make([]Advisory, 0, len(results))
-	windowStr := formatWindowShort(queryWindow(cfg))
+	windowStr := model.FormatDurationShort(queryWindow(cfg))
 
 	for _, r := range results {
 		srcStr := model.SafeIPString(r.key.srcIP[:])

@@ -21,7 +21,7 @@ LABEL org.opencontainers.image.title="FlowLens" \
       org.opencontainers.image.url="https://github.com/darkace1998/FlowLens" \
       org.opencontainers.image.source="https://github.com/darkace1998/FlowLens" \
       org.opencontainers.image.documentation="https://github.com/darkace1998/FlowLens/blob/main/README.md" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apk add --no-cache ca-certificates tzdata
 
@@ -42,9 +42,12 @@ USER flowlens
 
 EXPOSE 2055/udp 4739/udp 6343/udp 8080/tcp
 
-# Liveness probe: hit the /healthz endpoint every 30 seconds.
+# Liveness probe: hit the /healthz endpoint every 30 seconds, over HTTPS when
+# built-in TLS is enabled. Override it if you change the port in web.listen.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD wget -qO- http://localhost:8080/healthz || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/healthz \
+    || wget -qO- --no-check-certificate https://127.0.0.1:8080/healthz \
+    || exit 1
 
 ENTRYPOINT ["/app/flowlens"]
 CMD ["configs/flowlens.yaml"]

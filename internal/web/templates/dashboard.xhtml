@@ -7,14 +7,18 @@
 <div style="display: flex; align-items: center; gap: 1em; flex-wrap: wrap; margin-bottom: 0.5em;">
   <div class="refresh-indicator">Auto-refresh in <span id="countdown">30</span>s</div>
   <div class="time-range-selector">
-    <a href="/?range=5m" class="btn btn-sm{{if eq .SelectedRange "5m"}} active{{end}}">5m</a>
-    <a href="/?range=15m" class="btn btn-sm{{if eq .SelectedRange "15m"}} active{{end}}">15m</a>
-    <a href="/?range=1h" class="btn btn-sm{{if eq .SelectedRange "1h"}} active{{end}}">1h</a>
-    <a href="/?range=6h" class="btn btn-sm{{if eq .SelectedRange "6h"}} active{{end}}">6h</a>
-    <a href="/?range=24h" class="btn btn-sm{{if eq .SelectedRange "24h"}} active{{end}}">24h</a>
-    <a href="/" class="btn btn-sm{{if eq .SelectedRange ""}} active{{end}}">Default</a>
+    <a href="/?range=5m{{if $.IfaceFilter}}&amp;iface={{urlquery $.IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange "5m"}} active{{end}}">5m</a>
+    <a href="/?range=15m{{if $.IfaceFilter}}&amp;iface={{urlquery $.IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange "15m"}} active{{end}}">15m</a>
+    <a href="/?range=1h{{if $.IfaceFilter}}&amp;iface={{urlquery $.IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange "1h"}} active{{end}}">1h</a>
+    <a href="/?range=6h{{if $.IfaceFilter}}&amp;iface={{urlquery $.IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange "6h"}} active{{end}}">6h</a>
+    <a href="/?range=24h{{if $.IfaceFilter}}&amp;iface={{urlquery $.IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange "24h"}} active{{end}}">24h</a>
+    <a href="/{{if .IfaceFilter}}?iface={{urlquery .IfaceFilter}}{{end}}" class="btn btn-sm{{if eq .SelectedRange ""}} active{{end}}">Default</a>
   </div>
 </div>
+
+{{if .IfaceFilter}}
+<p class="flow-summary">Showing interface <strong>{{.IfaceFilter}}</strong> only. <a href="/{{if .SelectedRange}}?range={{.SelectedRange}}{{end}}">Clear interface filter</a></p>
+{{end}}
 
 <div class="stats-grid">
   <div class="stat-card">
@@ -49,6 +53,7 @@
   {{if .Latency.FlowsWithThru}}
   <div class="panel">
     <h2>Throughput Percentiles</h2>
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -60,6 +65,7 @@
         <tr><td>p99</td><td>{{.Latency.P99Thru}}</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="flow-summary">Based on {{.Latency.FlowsWithThru}} flows with duration &gt; 0</p>
   </div>
   {{end}}
@@ -67,6 +73,7 @@
   {{if .Latency.FlowsWithRTT}}
   <div class="panel">
     <h2>RTT Latency Percentiles</h2>
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -78,6 +85,7 @@
         <tr><td>p99</td><td>{{.Latency.P99RTT}}</td></tr>
       </tbody>
     </table>
+    </div>
     <p class="flow-summary">Based on {{.Latency.FlowsWithRTT}} stitched bidirectional flows</p>
   </div>
   {{end}}
@@ -88,6 +96,7 @@
 <div class="two-col">
   <div class="panel">
     <h2>TCP Health Summary</h2>
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Metric</th><th>Count</th><th>Rate</th></tr>
@@ -115,12 +124,14 @@
         </tr>
       </tbody>
     </table>
+    </div>
     <p class="flow-summary">Based on {{.TCPHealth.TotalTCPPackets}} TCP packets</p>
   </div>
 
   <div class="panel">
     <h2>Top Affected TCP Flows</h2>
     {{if .TCPHealth.TopRetransFlows}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Flow</th><th>Retrans</th><th>OOO</th><th>Loss</th><th>Rate</th></tr>
@@ -137,6 +148,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No TCP quality issues detected.</p>
     {{end}}
@@ -148,6 +160,7 @@
 <div class="two-col">
   <div class="panel">
     <h2>VoIP Quality Summary</h2>
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Metric</th><th>Value</th></tr>
@@ -166,12 +179,14 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     <p class="flow-summary">Based on {{.VoIP.TotalVoIPFlows}} detected VoIP flows (UDP 10000–20000, SIP 5060/5061)</p>
   </div>
 
   <div class="panel">
     <h2>Top VoIP Flows</h2>
     {{if .VoIP.TopVoIPFlows}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Flow</th><th>Jitter</th><th>MOS</th><th>Loss</th><th>Packets</th></tr>
@@ -188,6 +203,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No VoIP flows detected.</p>
     {{end}}
@@ -199,6 +215,7 @@
   <div class="panel">
     <h2>Top Sources</h2>
     {{if .TopSrc}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Source IP</th><th>Bytes</th><th>Packets</th><th>%</th></tr>
@@ -217,6 +234,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}
@@ -225,6 +243,7 @@
   <div class="panel">
     <h2>Top Destinations</h2>
     {{if .TopDst}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Destination IP</th><th>Bytes</th><th>Packets</th><th>%</th></tr>
@@ -243,6 +262,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}
@@ -253,6 +273,7 @@
   <div class="panel">
     <h2>L7 Application Protocols</h2>
     {{if .AppProtocols}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Application</th><th>Bytes</th><th>Flows</th><th>Share</th></tr>
@@ -271,6 +292,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}
@@ -279,6 +301,7 @@
   <div class="panel">
     <h2>Traffic Categories</h2>
     {{if .Categories}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Category</th><th>Bytes</th><th>Flows</th><th>Share</th></tr>
@@ -297,6 +320,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}
@@ -305,7 +329,8 @@
 
 {{if .Interfaces}}
 <div class="panel">
-  <h2>Traffic by Interface{{if .IfaceFilter}} <span class="filter-badge">Filtered: if{{.IfaceFilter}}</span>{{end}}</h2>
+  <h2>Traffic by Interface</h2>
+  <div class="table-responsive">
   <table class="sortable">
     <thead>
       <tr><th>Interface</th><th>Index</th><th>Bytes</th><th>Packets</th><th>Flows</th><th>Share</th><th>Filter</th></tr>
@@ -322,12 +347,12 @@
           <div class="bar-bg"><div class="bar-fill iface" style="width:{{.Pct}}%"></div></div>
           {{.Pct}}%
         </td>
-        <td><a href="/?iface={{.Index}}">view</a></td>
+        <td><a href="/?iface={{.Index}}{{if $.SelectedRange}}&amp;range={{$.SelectedRange}}{{end}}">view</a></td>
       </tr>
       {{end}}
     </tbody>
   </table>
-  {{if .IfaceFilter}}<p><a href="/">Clear interface filter</a></p>{{end}}
+  </div>
 </div>
 {{end}}
 
@@ -335,6 +360,7 @@
   <div class="panel">
     <h2>Protocol Breakdown</h2>
     {{if .Protocols}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>Protocol</th><th>Bytes</th><th>Packets</th><th>Share</th></tr>
@@ -353,6 +379,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}
@@ -361,6 +388,7 @@
   <div class="panel">
     <h2>Top Autonomous Systems</h2>
     {{if .TopAS}}
+    <div class="table-responsive">
     <table class="sortable">
       <thead>
         <tr><th>AS</th><th>Organisation</th><th>Bytes</th><th>Share</th></tr>
@@ -379,6 +407,7 @@
         {{end}}
       </tbody>
     </table>
+    </div>
     {{else}}
     <p class="empty">No flow data yet.</p>
     {{end}}

@@ -80,23 +80,21 @@ func DecodeNetFlowV5(data []byte, exporterIP net.IP) ([]model.Flow, error) {
 	// Base timestamp from the header.
 	baseTime := time.Unix(int64(hdr.UnixSecs), int64(hdr.UnixNsecs))
 
+	// The low 14 bits hold the sampling interval; 0 and 1 mean unsampled.
+	samplingInterval := uint32(hdr.SamplingInfo & 0x3FFF)
+
 	flows := make([]model.Flow, 0, hdr.Count)
 	for i := 0; i < int(hdr.Count); i++ {
 		offset := nfv5HeaderSize + i*nfv5RecordSize
 		rec := parseNFV5Record(data[offset : offset+nfv5RecordSize])
 
-		// Calculate flow duration from sysUptime-relative timestamps.
-		var duration time.Duration
-		if rec.Last >= rec.First {
-			duration = time.Duration(rec.Last-rec.First) * time.Millisecond
-		}
+		// Flow times are relative to the device's 32-bit uptime counter.
+		duration, _ := uptimeDelta(rec.Last, rec.First)
 
-		// Calculate flow timestamp: base time adjusted by how long ago the flow ended.
-		// flowEnd = sysUptime at flow end; header.SysUptime = current sysUptime.
+		// The flow ended (SysUptime - Last) before the packet was exported.
 		flowTimestamp := baseTime
-		if hdr.SysUptime >= rec.Last {
-			offset := time.Duration(hdr.SysUptime-rec.Last) * time.Millisecond
-			flowTimestamp = baseTime.Add(-offset)
+		if age, ok := uptimeDelta(hdr.SysUptime, rec.Last); ok {
+			flowTimestamp = baseTime.Add(-age)
 		}
 
 		// Use NextHop as Gateway for NetFlow v5
@@ -104,8 +102,8 @@ func DecodeNetFlowV5(data []byte, exporterIP net.IP) ([]model.Flow, error) {
 		if rec.NextHop != 0 {
 			gateway = uint32ToIP(rec.NextHop)
 		}
-		
-		flows = append(flows, model.Flow{
+
+		f := model.Flow{
 			Timestamp:   flowTimestamp,
 			SrcAddr:     uint32ToIP(rec.SrcAddr),
 			DstAddr:     uint32ToIP(rec.DstAddr),
@@ -125,8 +123,14 @@ func DecodeNetFlowV5(data []byte, exporterIP net.IP) ([]model.Flow, error) {
 			Gateway:     gateway,
 			Duration:    duration,
 			ExporterIP:  exporterIP,
-		})
-		flows[len(flows)-1].Classify()
+		}
+		if f.Protocol == model.ProtoICMP {
+			// v5 has no ICMP fields; type and code travel in the destination port.
+			f.ICMPType, f.ICMPCode = uint8(rec.DstPort>>8), uint8(rec.DstPort)
+		}
+		scaleSampled(&f, samplingInterval)
+		f.Classify()
+		flows = append(flows, f)
 	}
 
 	return flows, nil

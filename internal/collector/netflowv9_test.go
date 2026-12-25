@@ -8,7 +8,7 @@ import (
 )
 
 // buildNFV9TemplateFlowSet builds a Template FlowSet (ID 0) for the given template.
-func buildNFV9TemplateFlowSet(templateID uint16, fields []nfv9TemplateField) []byte {
+func buildNFV9TemplateFlowSet(templateID uint16, fields []templateField) []byte {
 	// FlowSet header: 4 bytes (ID=0, length)
 	// Template header: 4 bytes (templateID, fieldCount)
 	// Fields: 4 bytes each
@@ -24,7 +24,7 @@ func buildNFV9TemplateFlowSet(templateID uint16, fields []nfv9TemplateField) []b
 
 	off := 8
 	for _, f := range fields {
-		binary.BigEndian.PutUint16(data[off:off+2], f.Type)
+		binary.BigEndian.PutUint16(data[off:off+2], f.ID)
 		binary.BigEndian.PutUint16(data[off+2:off+4], f.Length)
 		off += 4
 	}
@@ -69,23 +69,23 @@ func buildNFV9Packet(sourceID uint32, sysUptime uint32, unixSecs uint32, flowSet
 }
 
 // standardNFV9Fields returns a basic template with common flow fields.
-func standardNFV9Fields() []nfv9TemplateField {
-	return []nfv9TemplateField{
-		{Type: nfv9FieldIPv4SrcAddr, Length: 4},
-		{Type: nfv9FieldIPv4DstAddr, Length: 4},
-		{Type: nfv9FieldL4SrcPort, Length: 2},
-		{Type: nfv9FieldL4DstPort, Length: 2},
-		{Type: nfv9FieldProtocol, Length: 1},
-		{Type: nfv9FieldInBytes, Length: 4},
-		{Type: nfv9FieldInPkts, Length: 4},
-		{Type: nfv9FieldTCPFlags, Length: 1},
-		{Type: nfv9FieldSrcTos, Length: 1},
-		{Type: nfv9FieldInputSNMP, Length: 2},
-		{Type: nfv9FieldOutputSNMP, Length: 2},
-		{Type: nfv9FieldSrcAS, Length: 2},
-		{Type: nfv9FieldDstAS, Length: 2},
-		{Type: nfv9FieldFirstSwitched, Length: 4},
-		{Type: nfv9FieldLastSwitched, Length: 4},
+func standardNFV9Fields() []templateField {
+	return []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieSourceTransportPort, Length: 2},
+		{ID: ieDestinationTransportPort, Length: 2},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieOctetDeltaCount, Length: 4},
+		{ID: iePacketDeltaCount, Length: 4},
+		{ID: ieTCPControlBits, Length: 1},
+		{ID: ieIPClassOfService, Length: 1},
+		{ID: ieIngressInterface, Length: 2},
+		{ID: ieEgressInterface, Length: 2},
+		{ID: ieBgpSourceAsNumber, Length: 2},
+		{ID: ieBgpDestinationAsNumber, Length: 2},
+		{ID: ieFlowStartSysUpTime, Length: 4},
+		{ID: ieFlowEndSysUpTime, Length: 4},
 	}
 }
 
@@ -132,7 +132,7 @@ func buildNFV9RecordData(srcIP, dstIP net.IP, srcPort, dstPort uint16,
 }
 
 func TestDecodeNetFlowV9_TemplateAndData(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("172.16.0.1")
 
 	fields := standardNFV9Fields()
@@ -213,7 +213,7 @@ func TestDecodeNetFlowV9_TemplateAndData(t *testing.T) {
 }
 
 func TestDecodeNetFlowV9_MultipleRecords(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 
 	fields := standardNFV9Fields()
 	tmplFS := buildNFV9TemplateFlowSet(256, fields)
@@ -251,7 +251,7 @@ func TestDecodeNetFlowV9_MultipleRecords(t *testing.T) {
 }
 
 func TestDecodeNetFlowV9_TemplateOnly(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 
 	fields := standardNFV9Fields()
 	tmplFS := buildNFV9TemplateFlowSet(256, fields)
@@ -268,7 +268,7 @@ func TestDecodeNetFlowV9_TemplateOnly(t *testing.T) {
 	}
 
 	// Verify template was cached
-	tmpl := cache.get(1, 256)
+	tmpl := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 256))
 	if tmpl == nil {
 		t.Fatal("template was not cached")
 	}
@@ -278,7 +278,7 @@ func TestDecodeNetFlowV9_TemplateOnly(t *testing.T) {
 }
 
 func TestDecodeNetFlowV9_DataWithoutTemplate(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 
 	recData := buildNFV9RecordData(
 		net.ParseIP("10.0.1.1"), net.ParseIP("192.168.1.1"),
@@ -302,7 +302,7 @@ func TestDecodeNetFlowV9_DataWithoutTemplate(t *testing.T) {
 
 func TestDecodeNetFlowV9_TooShortForHeader(t *testing.T) {
 	data := make([]byte, 10)
-	_, err := DecodeNetFlowV9(data, net.ParseIP("10.0.0.1"), NewNFV9TemplateCache())
+	_, err := DecodeNetFlowV9(data, net.ParseIP("10.0.0.1"), NewTemplateCache())
 	if err == nil {
 		t.Fatal("expected error for short packet, got nil")
 	}
@@ -311,14 +311,14 @@ func TestDecodeNetFlowV9_TooShortForHeader(t *testing.T) {
 func TestDecodeNetFlowV9_WrongVersion(t *testing.T) {
 	pkt := buildNFV9Packet(1, 600000, 1700000000)
 	binary.BigEndian.PutUint16(pkt[0:2], 5)
-	_, err := DecodeNetFlowV9(pkt, net.ParseIP("10.0.0.1"), NewNFV9TemplateCache())
+	_, err := DecodeNetFlowV9(pkt, net.ParseIP("10.0.0.1"), NewTemplateCache())
 	if err == nil {
 		t.Fatal("expected error for wrong version, got nil")
 	}
 }
 
 func TestDecodeNetFlowV9_TemplateCachePersists(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	fields := standardNFV9Fields()

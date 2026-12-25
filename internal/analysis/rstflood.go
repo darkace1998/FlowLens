@@ -54,8 +54,15 @@ func (RSTFloodDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig
 				s = &targetStats{sources: make(map[string]struct{})}
 				targets[dst] = s
 			}
-			s.packets += f.Packets
-			s.bytes += f.Bytes
+			// Flags accumulate over a flow, so an ordinary connection that ends
+			// in a reset contains one RST, not one per packet.
+			packets, bytes := f.Packets, f.Bytes
+			if f.TCPFlags&^0x14 != 0 && packets > 1 { // more than RST and ACK
+				bytes /= packets
+				packets = 1
+			}
+			s.packets += packets
+			s.bytes += bytes
 			s.sources[model.SafeIPString(f.SrcAddr)] = struct{}{}
 		}
 	}
@@ -104,7 +111,7 @@ func (RSTFloodDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig
 				"%s received %s TCP RST packets (%s) from %d unique sources in the last %s. "+
 					"This may indicate a RST flood DDoS attack, or aggressive backscatter from spoofed scans.",
 				r.ip, util.FormatCount(r.packets), util.FormatBytes(r.bytes),
-				r.sources, formatWindowShort(queryWindow(cfg)),
+				r.sources, model.FormatDurationShort(queryWindow(cfg)),
 			),
 			Action: fmt.Sprintf(
 				"Investigate traffic to %s. If malicious, implement rate limiting or block anomalous sources.",

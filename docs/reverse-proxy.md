@@ -24,6 +24,12 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # PCAP imports (up to 200 MB) and downloads
+        client_max_body_size    210m;
+        proxy_request_buffering off;
+        proxy_read_timeout      30m;
+        proxy_send_timeout      30m;
     }
 }
 
@@ -57,6 +63,12 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # PCAP imports (up to 200 MB) and downloads
+        client_max_body_size    210m;
+        proxy_request_buffering off;
+        proxy_read_timeout      30m;
+        proxy_send_timeout      30m;
     }
 
     # Allow the health check endpoint without auth
@@ -102,6 +114,12 @@ server {
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+
+        # PCAP imports (up to 200 MB) and downloads
+        client_max_body_size    210m;
+        proxy_request_buffering off;
+        proxy_read_timeout      30m;
+        proxy_send_timeout      30m;
     }
 }
 ```
@@ -126,19 +144,17 @@ That's it — Caddy handles TLS certificate provisioning, renewal, and HTTPS red
 
 ```caddy
 flowlens.example.com {
-    basicauth / {
+    # Everything except the health check needs a password.
+    @protected not path /healthz
+    basic_auth @protected {
         admin $2a$14$... # bcrypt hash of password
-    }
-
-    # Allow health check without auth
-    @healthz path /healthz
-    route @healthz {
-        reverse_proxy 127.0.0.1:8080
     }
 
     reverse_proxy 127.0.0.1:8080
 }
 ```
+
+> **Warning:** Do not write `basic_auth /`. In Caddy, `/` matches only the start page, so every other page and the API would stay open. Caddy before 2.8 spells the directive `basicauth`.
 
 Generate a bcrypt hash for the password:
 
@@ -168,7 +184,7 @@ flowlens.example.com {
 
 ## Docker Compose with nginx
 
-A complete example with FlowLens behind nginx with automatic TLS (using certbot):
+An example with FlowLens behind nginx. Put your certificate in `./certs/flowlens.pem` and its key in `./private/flowlens.key`, and save one of the nginx configurations above as `./nginx.conf` with `proxy_pass http://flowlens:8080;`. Obtaining and renewing the certificate (for example with certbot) is not part of this example.
 
 ```yaml
 services:

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/darkace1998/FlowLens/internal/model"
+	"github.com/darkace1998/FlowLens/internal/packet"
 )
 
 // sFlow v5 constants (RFC 3176 / sFlow v5 spec).
@@ -21,44 +22,11 @@ const (
 	sflowGenericIfCounters         = 1  // enterprise=0, format=1 — generic interface counters
 )
 
-// Packet parsing constants — network protocol header sizes and field offsets.
+// sFlow record layout constants.
 const (
 	// IPv4 / IPv6 address types in sFlow agent address field.
 	sflowAddrTypeIPv4 = 1
 	sflowAddrTypeIPv6 = 2
-
-	// Ethernet header sizes.
-	ethHeaderSize = 14 // 6 dst MAC + 6 src MAC + 2 EtherType
-	macAddrLen    = 6  // IEEE 802 MAC address length
-
-	// EtherType values (IEEE 802.3).
-	etherTypeVLAN = 0x8100 // 802.1Q VLAN tag
-	etherTypeQinQ = 0x88A8 // 802.1ad QinQ (stacked) VLAN tag
-	etherTypeIPv4 = 0x0800
-	etherTypeIPv6 = 0x86DD
-
-	// VLAN ID mask (12-bit field in 802.1Q tag).
-	vlanIDMask = 0x0FFF
-
-	// IP header sizes.
-	ipv4MinHeaderSize = 20 // Minimum IPv4 header (no options)
-	ipv6HeaderSize    = 40 // Fixed IPv6 header size
-
-	// IP protocol numbers (IANA).
-	protoTCP = 6
-	protoUDP = 17
-
-	// IPv6 extension header next-header values (IANA).
-	protoIPv6HopByHop = 0  // hop-by-hop options
-	protoIPv6Routing  = 43 // routing header
-	protoIPv6Fragment = 44 // fragment header
-	protoIPv6AH       = 51 // authentication header
-	protoIPv6DestOpts = 60 // destination options
-
-	// TCP header field offsets / sizes.
-	tcpUDPPortsMinLen = 4  // Minimum bytes needed to read src+dst port
-	tcpFlagsMinLen    = 14 // Minimum bytes to reach TCP flags byte (offset 13 + 1)
-	tcpFlagsOffset    = 13 // Byte offset of TCP flags within TCP header
 
 	// Ethernet protocol for raw packet header.
 	sflowHeaderProtocolEthernet = 1
@@ -154,11 +122,9 @@ func DecodeSFlow(data []byte, exporterIP net.IP) ([]model.Flow, []SFlowCounterSa
 
 	// subAgentID := binary.BigEndian.Uint32(data[offset : offset+4])
 	// seqNumber  := binary.BigEndian.Uint32(data[offset+4 : offset+8])
-	sysUptime := binary.BigEndian.Uint32(data[offset+8 : offset+12])
+	// sysUptime  := binary.BigEndian.Uint32(data[offset+8 : offset+12])
 	numSamples := binary.BigEndian.Uint32(data[offset+12 : offset+16])
 	offset += 16
-
-	_ = sysUptime // used for future timestamp calculations
 
 	now := time.Now()
 
@@ -293,10 +259,7 @@ func decodeSFlowFlowSample(data []byte, exporterIP net.IP, ts time.Time, expande
 		}
 
 		// Apply sampling rate multiplier to byte/packet counts.
-		if samplingRate > 1 {
-			f.Bytes = saturatingMulUint64(f.Bytes, samplingRate)
-			f.Packets = saturatingMulUint64(f.Packets, samplingRate)
-		}
+		scaleSampled(&f, samplingRate)
 
 		f.InputIface = inputIface
 		f.OutputIface = outputIface
@@ -322,7 +285,7 @@ func decodeSFlowRawPacketHeader(data []byte, ts time.Time) (model.Flow, bool) {
 	// strippedBytes := binary.BigEndian.Uint32(data[8:12])
 	headerLen := binary.BigEndian.Uint32(data[12:16])
 
-	if len(data) < sflowRawHeaderMinLen+int(headerLen) {
+	if uint64(len(data)) < sflowRawHeaderMinLen+uint64(headerLen) {
 		return model.Flow{}, false
 	}
 
@@ -332,180 +295,12 @@ func decodeSFlowRawPacketHeader(data []byte, ts time.Time) (model.Flow, bool) {
 		return model.Flow{}, false
 	}
 
-	f, ok := decodeSFlowEthernet(headerData, ts, frameLength)
-	return f, ok
-}
-
-// decodeSFlowEthernet parses an Ethernet header and extracts IP flow fields.
-func decodeSFlowEthernet(data []byte, ts time.Time, frameLength uint32) (model.Flow, bool) {
-	if len(data) < ethHeaderSize {
+	f, ok := packet.Decode(headerData)
+	if !ok {
 		return model.Flow{}, false
 	}
-
-	// Extract L2 metadata.
-	dstMAC := make(net.HardwareAddr, macAddrLen)
-	srcMAC := make(net.HardwareAddr, macAddrLen)
-	copy(dstMAC, data[0:6])
-	copy(srcMAC, data[6:12])
-
-	etherType := uint16(data[12])<<8 | uint16(data[13])
-	offset := ethHeaderSize
-
-	var vlanID uint16
-	// Handle 802.1Q / 802.1ad VLAN tags, including stacked (QinQ) tags.
-	for etherType == etherTypeVLAN || etherType == etherTypeQinQ {
-		if len(data) < offset+4 {
-			return model.Flow{}, false
-		}
-		vlanID = (uint16(data[offset])<<8 | uint16(data[offset+1])) & vlanIDMask
-		etherType = uint16(data[offset+2])<<8 | uint16(data[offset+3])
-		offset += 4
-	}
-
-	var f model.Flow
-	var ok bool
-	switch etherType {
-	case etherTypeIPv4:
-		f, ok = decodeSFlowIPv4(data[offset:], ts, frameLength)
-	case etherTypeIPv6:
-		f, ok = decodeSFlowIPv6(data[offset:], ts, frameLength)
-	default:
-		return model.Flow{}, false
-	}
-
-	if ok {
-		f.SrcMAC = srcMAC
-		f.DstMAC = dstMAC
-		f.VLAN = vlanID
-		f.EtherType = etherType
-	}
-	return f, ok
-}
-
-// decodeSFlowIPv4 parses an IPv4 packet header from an sFlow sample.
-func decodeSFlowIPv4(data []byte, ts time.Time, frameLength uint32) (model.Flow, bool) {
-	if len(data) < ipv4MinHeaderSize {
-		return model.Flow{}, false
-	}
-
-	ihl := int(data[0]&0x0f) * 4
-	if ihl < ipv4MinHeaderSize || len(data) < ihl {
-		return model.Flow{}, false
-	}
-
-	proto := data[9]
-	srcIP := make(net.IP, net.IPv4len)
-	dstIP := make(net.IP, net.IPv4len)
-	copy(srcIP, data[12:16])
-	copy(dstIP, data[16:20])
-	tos := data[1]
-
-	f := model.Flow{
-		Timestamp: ts,
-		SrcAddr:   srcIP,
-		DstAddr:   dstIP,
-		Protocol:  proto,
-		Bytes:     uint64(frameLength),
-		Packets:   1,
-		ToS:       tos,
-	}
-
-	l4Data := data[ihl:]
-	switch proto {
-	case protoTCP:
-		if len(l4Data) >= tcpFlagsMinLen {
-			f.SrcPort = uint16(l4Data[0])<<8 | uint16(l4Data[1])
-			f.DstPort = uint16(l4Data[2])<<8 | uint16(l4Data[3])
-			f.TCPFlags = l4Data[tcpFlagsOffset]
-		}
-	case protoUDP:
-		if len(l4Data) >= tcpUDPPortsMinLen {
-			f.SrcPort = uint16(l4Data[0])<<8 | uint16(l4Data[1])
-			f.DstPort = uint16(l4Data[2])<<8 | uint16(l4Data[3])
-		}
-	}
-
-	return f, true
-}
-
-// decodeSFlowIPv6 parses an IPv6 packet header from an sFlow sample.
-func decodeSFlowIPv6(data []byte, ts time.Time, frameLength uint32) (model.Flow, bool) {
-	if len(data) < ipv6HeaderSize {
-		return model.Flow{}, false
-	}
-
-	proto := data[6]  // Next Header
-	hopLimit := data[7] // Hop Limit doubles as the flow TTL
-	srcIP := make(net.IP, net.IPv6len)
-	dstIP := make(net.IP, net.IPv6len)
-	copy(srcIP, data[8:24])
-	copy(dstIP, data[24:40])
-
-	f := model.Flow{
-		Timestamp: ts,
-		SrcAddr:   srcIP,
-		DstAddr:   dstIP,
-		Protocol:  proto,
-		Bytes:     uint64(frameLength),
-		Packets:   1,
-		TTL:       hopLimit,
-	}
-
-	// Walk IPv6 extension headers to find the real L4 protocol and offset.
-	off := ipv6HeaderSize
-walk:
-	for {
-		switch proto {
-		case protoIPv6HopByHop, protoIPv6Routing, protoIPv6DestOpts:
-			// hdrlen = (data[off+1]+1)*8
-			if len(data) < off+2 {
-				return model.Flow{}, false
-			}
-			hdrLen := (int(data[off+1]) + 1) * 8
-			if len(data) < off+hdrLen {
-				return model.Flow{}, false
-			}
-			proto = data[off]
-			off += hdrLen
-		case protoIPv6Fragment:
-			// Fragment header is a fixed 8 bytes.
-			if len(data) < off+8 {
-				return model.Flow{}, false
-			}
-			proto = data[off]
-			off += 8
-		case protoIPv6AH:
-			// AH length = (data[off+1]+2)*4
-			if len(data) < off+2 {
-				return model.Flow{}, false
-			}
-			hdrLen := (int(data[off+1]) + 2) * 4
-			if len(data) < off+hdrLen {
-				return model.Flow{}, false
-			}
-			proto = data[off]
-			off += hdrLen
-		default:
-			break walk
-		}
-	}
-
-	f.Protocol = proto
-	l4Data := data[off:]
-	switch proto {
-	case protoTCP:
-		if len(l4Data) >= tcpFlagsMinLen {
-			f.SrcPort = uint16(l4Data[0])<<8 | uint16(l4Data[1])
-			f.DstPort = uint16(l4Data[2])<<8 | uint16(l4Data[3])
-			f.TCPFlags = l4Data[tcpFlagsOffset]
-		}
-	case protoUDP:
-		if len(l4Data) >= tcpUDPPortsMinLen {
-			f.SrcPort = uint16(l4Data[0])<<8 | uint16(l4Data[1])
-			f.DstPort = uint16(l4Data[2])<<8 | uint16(l4Data[3])
-		}
-	}
-
+	f.Timestamp = ts
+	f.Bytes = uint64(frameLength) // the sampled header is truncated; use the wire length
 	return f, true
 }
 
@@ -598,17 +393,4 @@ func decodeSFlowCounterSample(data []byte, agentIP net.IP, ts time.Time, expande
 	}
 
 	return counters
-}
-
-func saturatingMulUint64(v uint64, m uint32) uint64 {
-	const maxUint64 = ^uint64(0)
-
-	if v == 0 || m <= 1 {
-		return v
-	}
-	mul := uint64(m)
-	if v > maxUint64/mul {
-		return maxUint64
-	}
-	return v * mul
 }

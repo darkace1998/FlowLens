@@ -78,7 +78,23 @@ To use a custom configuration file, uncomment the relevant volume line in `docke
 helm install flowlens deploy/helm/flowlens/
 ```
 
-See chart options in `deploy/helm/flowlens/values.yaml`.
+Set FlowLens options under `config`, using the keys from the [configuration reference](configuration.md):
+
+```yaml
+# my-values.yaml
+service:
+  type: LoadBalancer   # so network devices can reach the UDP ports
+config:
+  web:
+    username: admin
+    password: change-me
+```
+
+```bash
+helm install flowlens deploy/helm/flowlens/ -f my-values.yaml
+```
+
+See all chart options in `deploy/helm/flowlens/values.yaml`.
 
 ## Resource Sizing Guidance
 

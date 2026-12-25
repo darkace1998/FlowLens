@@ -49,6 +49,14 @@ If you encounter issues while running FlowLens, check the common problems and so
 4. **Basic Auth:** If Basic Auth is enabled but you forgot the credentials, check `web.username` and `web.password` in the configuration.
 5. **TLS Configuration:** If `web.tls_cert` and `web.tls_key` are configured, you must access the dashboard via `https://`.
 
+## FlowLens Exits at Startup
+
+**Symptoms:** The process ends right away with an `ERROR` line.
+
+**Solutions:**
+1. **Invalid Configuration:** The message names each invalid setting. See [Validation](configuration.md#validation).
+2. **Address Already in Use:** Another program (or a second FlowLens) uses a collector port or the web address. Stop it or change the port.
+
 ## Advisories Webhook Not Firing
 
 **Symptoms:** Advisories appear in the dashboard, but external systems are not receiving webhook POST requests.

@@ -6,14 +6,23 @@ metadata:
     {{- include "flowlens.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # Two pods must never open the same database, and a ReadWriteOnce volume cannot
+  # move to a new pod while the old one still runs.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "flowlens.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
+      {{- if or .Values.podAnnotations .Values.config }}
       annotations:
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.config }}
+        checksum/config: {{ toYaml .Values.config | sha256sum }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "flowlens.selectorLabels" . | nindent 8 }}
@@ -51,24 +60,34 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            {{- if .Values.persistence.data.enabled }}
             - name: data
               mountPath: /app/data
-            {{- end }}
-            {{- if .Values.persistence.captures.enabled }}
             - name: captures
               mountPath: /app/captures
+            {{- if .Values.config }}
+            - name: config
+              mountPath: /app/configs
+              readOnly: true
             {{- end }}
       volumes:
-        {{- if .Values.persistence.data.enabled }}
         - name: data
+          {{- if .Values.persistence.data.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "flowlens.fullname" . }}-data
-        {{- end }}
-        {{- if .Values.persistence.captures.enabled }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: captures
+          {{- if .Values.persistence.captures.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "flowlens.fullname" . }}-captures
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.config }}
+        - name: config
+          secret:
+            secretName: {{ include "flowlens.fullname" . }}-config
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

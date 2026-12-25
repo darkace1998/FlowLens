@@ -1,404 +1,143 @@
 /**
- * FlowLens - Client-side Table Sorting
- * 
- * Provides interactive sorting for all tables with the 'sortable' class.
- * Supports numeric, IP address, timestamp, and string column types.
+ * FlowLens - Client-side table sorting for tables with the 'sortable' class.
+ *
+ * Every cell is converted to a sort key based on its content, so columns need no
+ * type annotations. Click a header to sort; click again to reverse.
  */
-
 (function() {
   'use strict';
 
-  // IP address comparison function
-  function compareIP(a, b) {
-    // Parse IP addresses (IPv4 or IPv6)
-    function parseIP(ip) {
-      if (!ip || ip === '—' || ip === '-' || ip === '') return [0, 0, 0, 0];
-      
-      // Handle IPv6 addresses
-      if (ip.includes(':')) {
-        // For simplicity, we'll compare IPv6 as strings
-        // A proper implementation would parse all 8 hextets
-        return [0, 0, 0, 1, ip]; // Mark as IPv6 for string comparison
-      }
-      
-      // Parse IPv4
-      const parts = ip.split('.').map(parseFloat);
-      if (parts.length !== 4) return [0, 0, 0, 0];
-      return parts;
+  var DECIMAL = { '': 1, K: 1e3, M: 1e6, B: 1e9, G: 1e9, T: 1e12, P: 1e15, E: 1e18 };
+  var BINARY = { '': 1, K: 1024, M: Math.pow(1024, 2), G: Math.pow(1024, 3), T: Math.pow(1024, 4), P: Math.pow(1024, 5), E: Math.pow(1024, 6) };
+  var SECONDS = { ns: 1e-9, 'µs': 1e-6, 'μs': 1e-6, us: 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600, d: 86400 };
+  var NUMBER = '([\\d,]*\\.?\\d+)';
+  var DURATION = /([\d.]+)\s*(ns|µs|μs|us|ms|[smhd])/g;
+  var DURATION_ONLY = /^(?:[\d.]+\s*(?:ns|µs|μs|us|ms|[smhd])\s*)+(?:ago)?$/;
+
+  function toNumber(s) { return parseFloat(s.replace(/,/g, '')); }
+
+  // IPv4 and IPv6 addresses become fixed-width hex strings, which sort correctly.
+  function ipKey(s) {
+    var m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (m) {
+      return '4' + m.slice(1).map(function(o) { return ('00' + o).slice(-3); }).join('');
     }
-    
-    const ipA = parseIP(a);
-    const ipB = parseIP(b);
-    
-    // If both are IPv4
-    if (ipA.length === 4 && ipB.length === 4) {
-      for (let i = 0; i < 4; i++) {
-        if (ipA[i] < ipB[i]) return -1;
-        if (ipA[i] > ipB[i]) return 1;
-      }
-      return 0;
-    }
-    
-    // For IPv6 or mixed, use string comparison
-    return a.localeCompare(b);
+    if (!/^[0-9a-f:]+$/i.test(s) || s.split(':').length < 3 || /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(s)) return null;
+    var halves = s.toLowerCase().split('::');
+    var head = halves[0] ? halves[0].split(':') : [];
+    var tail = halves[1] ? halves[1].split(':') : [];
+    while (halves.length > 1 && head.length + tail.length < 8) head.push('0');
+    return '6' + head.concat(tail).map(function(h) { return ('000' + h).slice(-4); }).join('');
   }
 
-  // Numeric comparison with support for various formats
-  function compareNumeric(a, b) {
-    function parseNumeric(val) {
-      if (!val || val === '—' || val === '-' || val === '') return 0;
-      
-      val = val.trim();
-      
-      // Handle formatted bytes with units (B, KB, MB, GB, TB)
-      const byteMatch = val.match(/^([\d.,]+)\s*([KMGT]?)B?$/i);
-      if (byteMatch) {
-        const num = parseFloat(byteMatch[1].replace(',', ''));
-        const unit = byteMatch[2].toUpperCase();
-        const multipliers = { '': 1, K: 1000, M: 1000000, G: 1000000000, T: 1000000000000 };
-        return num * (multipliers[unit] || 1);
-      }
-      
-      // Handle network speeds (bps, Kbps, Mbps, Gbps)
-      const speedMatch = val.match(/^([\d.,]+)\s*([KMGT]?)bps$/i);
-      if (speedMatch) {
-        const num = parseFloat(speedMatch[1].replace(',', ''));
-        const unit = speedMatch[2].toUpperCase();
-        const multipliers = { '': 1, K: 1000, M: 1000000, G: 1000000000, T: 1000000000000 };
-        return num * (multipliers[unit] || 1);
-      }
-      
-      // Handle plain numbers with optional decimal points
-      return parseFloat(val.replace(/,/g, '')) || 0;
+  // sortKey returns null for empty cells, a number, or a string.
+  function sortKey(text) {
+    var s = text.trim(), m;
+    if (s === '' || s === '—' || s === '-') return null;
+
+    var ip = ipKey(s);
+    if (ip) return ip;
+    // Dates in YYYY-MM-DD hh:mm:ss form and clock times sort as text.
+    if (/^\d{4}-\d{2}-\d{2}/.test(s) || /^\d{2}:\d{2}/.test(s)) return s;
+
+    if (DURATION_ONLY.test(s)) {
+      var total = 0;
+      DURATION.lastIndex = 0;
+      while ((m = DURATION.exec(s))) total += parseFloat(m[1]) * SECONDS[m[2]];
+      return total;
     }
-    
-    const numA = parseNumeric(a);
-    const numB = parseNumeric(b);
-    return numA - numB;
+    if ((m = s.match(new RegExp('^' + NUMBER + '\\s*([KMGTPE]?)(?:bps|pps)$', 'i')))) return toNumber(m[1]) * DECIMAL[m[2].toUpperCase()];
+    // Byte sizes have a space before the unit ("1.5 GB"), counts do not ("1.5B").
+    if ((m = s.match(new RegExp('^' + NUMBER + '\\s+([KMGTPE]?)i?B$')))) return toNumber(m[1]) * BINARY[m[2]];
+    if ((m = s.match(new RegExp('^' + NUMBER + '([KMBGTPE]?)$')))) return toNumber(m[1]) * DECIMAL[m[2]];
+    // "12.5%", "3 (2 flows)" and similar: the leading number decides.
+    if ((m = s.match(new RegExp('^' + NUMBER + '(?=%|\\s|$)')))) return toNumber(m[1]);
+    if ((m = s.match(/^AS(\d+)$/))) return parseFloat(m[1]);
+    return s;
   }
 
-  // Timestamp comparison
-  function compareTimestamp(a, b) {
-    if (!a || a === '—' || a === '-' || !b || b === '—' || b === '-') {
-      return a.toString().localeCompare(b.toString());
-    }
-    
-    // Try to parse as various date formats
-    function parseDate(d) {
-      d = d.trim();
-      
-      // Try ISO format with time: "2026-06-22 20:30:45" or "2026-06-22T20:30:45"
-      // Also handle "2026-06-22 20:30:45.123456"
-      const isoMatch = d.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/);
-      if (isoMatch) {
-        const year = parseInt(isoMatch[1], 10);
-        const month = parseInt(isoMatch[2], 10) - 1; // Months are 0-indexed
-        const day = parseInt(isoMatch[3], 10);
-        const hours = parseInt(isoMatch[4], 10);
-        const minutes = parseInt(isoMatch[5], 10);
-        const seconds = parseInt(isoMatch[6], 10);
-        return new Date(year, month, day, hours, minutes, seconds).getTime();
-      }
-      
-      // Try ISO date only: "2026-06-22"
-      const dateMatch = d.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      if (dateMatch) {
-        const year = parseInt(dateMatch[1], 10);
-        const month = parseInt(dateMatch[2], 10) - 1;
-        const day = parseInt(dateMatch[3], 10);
-        return new Date(year, month, day).getTime();
-      }
-      
-      // Try standard JavaScript Date.parse (handles ISO, RFC2822, etc.)
-      const parsed = Date.parse(d);
-      if (!isNaN(parsed)) return parsed;
-      
-      // Try Unix timestamp (seconds or milliseconds)
-      const num = parseFloat(d);
-      if (!isNaN(num)) {
-        if (num > 1e10) return num; // milliseconds
-        if (num > 1e9) return num * 1000; // seconds
-      }
-      
-      return 0;
-    }
-    
-    const timeA = parseDate(a);
-    const timeB = parseDate(b);
-    
-    // If both are valid timestamps, compare numerically
-    if (timeA > 0 && timeB > 0) {
-      return timeA - timeB;
-    }
-    
-    // Fallback to string comparison
-    return a.toString().localeCompare(b.toString());
+  // compareKeys orders numbers before text.
+  function compareKeys(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') return a - b;
+    if (typeof a === 'number') return -1;
+    if (typeof b === 'number') return 1;
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
   }
 
-  // Duration comparison with support for complex formats
-  function compareDuration(a, b) {
-    function parseDuration(d) {
-      if (!d || d === '—' || d === '-') return 0;
-      
-      d = d.trim();
-      
-      // Handle formats like "2m3.42s", "1h2m3.45s", "30.27s"
-      // Match all time components: hours, minutes, seconds
-      const match = d.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?$/i);
-      if (match) {
-        const hours = parseFloat(match[1] || '0');
-        const minutes = parseFloat(match[2] || '0');
-        const seconds = parseFloat(match[3] || '0');
-        return hours * 3600 + minutes * 60 + seconds;
-      }
-      
-      // Handle simple formats like "30m", "2h", "45s"
-      const simpleMatch = d.match(/^([\d.]+)\s*([hmsd])$/i);
-      if (simpleMatch) {
-        const num = parseFloat(simpleMatch[1]);
-        const unit = simpleMatch[2].toLowerCase();
-        const multipliers = { s: 1, m: 60, h: 3600, d: 86400 };
-        return num * (multipliers[unit] || 1);
-      }
-      
-      // Try to parse as plain number (seconds)
-      const plainNum = parseFloat(d);
-      if (!isNaN(plainNum)) {
-        return plainNum;
-      }
-      
-      return 0;
-    }
-    
-    const durA = parseDuration(a);
-    const durB = parseDuration(b);
-    return durA - durB;
-  }
-
-  // Age comparison (same as duration, but also handles relative time like "5m ago", "2h ago")
-  function compareAge(a, b) {
-    function parseAge(d) {
-      if (!d || d === '—' || d === '-' || d === '') return 0;
-      
-      d = d.trim();
-      
-      // Handle "X ago" format - extract the number and unit
-      const agoMatch = d.match(/^([\d.]+)\s*([hmsd]?)\s+ago$/i);
-      if (agoMatch) {
-        const num = parseFloat(agoMatch[1]);
-        const unit = agoMatch[2].toLowerCase();
-        const multipliers = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
-        return num * (multipliers[unit] || 1);
-      }
-      
-      // Handle "in X" format (future)
-      const inMatch = d.match(/^in\s+([\d.]+)\s*([hmsd]?)$/i);
-      if (inMatch) {
-        const num = parseFloat(inMatch[1]);
-        const unit = inMatch[2].toLowerCase();
-        const multipliers = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
-        // Return negative to sort "in X" before "X ago"
-        return - (num * (multipliers[unit] || 1));
-      }
-      
-      // Fall back to duration parsing
-      return parseDuration(d);
-    }
-    
-    const ageA = parseAge(a);
-    const ageB = parseAge(b);
-    return ageA - ageB;
-  }
-
-  // Main sort function
-  function sortTable(header, columnIndex) {
-    const table = header.closest('table');
-    if (!table) return;
-    
-    const tbody = table.querySelector('tbody');
+  function applySort(header, columnIndex, direction) {
+    var table = header.closest('table');
+    var tbody = table && table.querySelector('tbody');
     if (!tbody) return;
-    
-    const rows = Array.from(tbody.querySelectorAll('tr'));
-    if (rows.length <= 1) return; // No need to sort if 0 or 1 row
-    
-    // Get header text once for efficiency
-    const headerText = header.textContent.trim().toLowerCase();
-    
-    // Determine sort type from data attributes or header text
-    const isNumeric = header.hasAttribute('data-sort-numeric') || 
-                     headerText.includes('bytes') ||
-                     headerText.includes('packets') ||
-                     headerText.includes('flows') ||
-                     headerText.includes('port') ||
-                     headerText.includes('count') ||
-                     headerText.includes('rtt') ||
-                     headerText.includes('jitter') ||
-                     headerText.includes('mos') ||
-                     headerText.includes('throughput') ||
-                     headerText.includes('bps') ||
-                     headerText.includes('speed') ||
-                     headerText.includes('util') ||
-                     headerText.includes('rate') ||
-                     headerText.includes('share') ||
-                     headerText.includes('pct') ||
-                     headerText.includes('%') ||
-                     headerText.includes('index') ||
-                     headerText.includes('asn') ||
-                     headerText.includes('value');
-    
-    const isIP = header.hasAttribute('data-sort-ip') ||
-                headerText.includes('ip') ||
-                headerText.includes('address') ||
-                headerText.includes('gateway') ||
-                headerText.includes('src') ||
-                headerText.includes('dst') ||
-                headerText.includes('exporter') ||
-                headerText.includes('host') ||
-                headerText.includes('mac');
-    
-    const isTimestamp = header.hasAttribute('data-sort-timestamp') ||
-                       headerText.includes('time') ||
-                       headerText.includes('first seen') ||
-                       headerText.includes('last seen') ||
-                       headerText.includes('started') ||
-                       headerText.includes('modified') ||
-                       headerText.includes('date') ||
-                       headerText.includes('timestamp') ||
-                       headerText === 'time';
-    
-    const isDuration = header.hasAttribute('data-sort-duration') ||
-                      headerText.includes('duration') ||
-                      headerText.includes('age');
-    
-    // Get current sort direction and toggle it
-    const currentDir = header.getAttribute('data-sort-dir') || 'none';
-    let direction;
-    if (currentDir === 'none' || currentDir === 'desc') {
-      direction = 'asc';
-    } else {
-      direction = 'desc';
-    }
-    
-    // Remove sort indicators from all headers in this table
-    table.querySelectorAll('th').forEach(h => {
-      h.removeAttribute('data-sort-dir');
-      // Remove sort indicators from header text
-      const span = h.querySelector('.sort-indicator');
-      if (span) {
-        h.removeChild(span);
-      }
+
+    var rows = Array.from(tbody.rows).map(function(row) {
+      var cell = row.cells[columnIndex];
+      return { row: row, key: cell ? sortKey(cell.textContent) : null };
     });
-    
-    // Sort rows
-    rows.sort((rowA, rowB) => {
-      const cellA = rowA.cells[columnIndex];
-      const cellB = rowB.cells[columnIndex];
-      
-      if (!cellA || !cellB) return 0;
-      
-      const valA = cellA.textContent.trim();
-      const valB = cellB.textContent.trim();
-      
-      let result;
-      
-      if (isNumeric) {
-        result = compareNumeric(valA, valB);
-      } else if (isIP) {
-        result = compareIP(valA, valB);
-      } else if (isTimestamp) {
-        result = compareTimestamp(valA, valB);
-      } else if (isDuration || headerText === 'age') {
-        // Use compareAge for "Age" column specifically as it handles "X ago" format
-        result = headerText === 'age' ? compareAge(valA, valB) : compareDuration(valA, valB);
-      } else {
-        // Default: string comparison
-        result = valA.localeCompare(valB, undefined, { numeric: true });
-      }
-      
-      // Reverse for descending
+    rows.sort(function(a, b) {
+      // Empty cells stay at the bottom in both directions.
+      if (a.key === null || b.key === null) return (a.key === null) - (b.key === null);
+      var result = compareKeys(a.key, b.key);
       return direction === 'asc' ? result : -result;
     });
-    
-    // Re-append sorted rows
-    rows.forEach(row => tbody.appendChild(row));
-    
-    // Update current header with sort indicator
+    rows.forEach(function(r) { tbody.appendChild(r.row); });
+
+    table.querySelectorAll('thead th').forEach(function(h) {
+      h.removeAttribute('data-sort-dir');
+      h.removeAttribute('aria-sort');
+      var old = h.querySelector('.sort-indicator');
+      if (old) old.remove();
+    });
     header.setAttribute('data-sort-dir', direction);
-    
-    // Add visual sort indicator
-    const indicator = document.createElement('span');
+    header.setAttribute('aria-sort', direction === 'asc' ? 'ascending' : 'descending');
+    var indicator = document.createElement('span');
     indicator.className = 'sort-indicator';
-    indicator.style.marginLeft = '0.25em';
-    indicator.style.fontSize = '0.8em';
-    indicator.style.opacity = '0.6';
+    indicator.setAttribute('aria-hidden', 'true');
     indicator.textContent = direction === 'asc' ? '▲' : '▼';
     header.appendChild(indicator);
-    
-    // Store sort state in localStorage for persistence
-    try {
-      const tableId = table.id || table.className.replace(/\s+/g, '_');
-      localStorage.setItem('flowlens-sort-' + tableId + '-' + columnIndex, direction);
-    } catch (e) {
-      // localStorage might not be available (private browsing, etc.)
-    }
   }
 
-  // Initialize sorting for all sortable tables
+  // Each table remembers one column per page, e.g. "3:desc".
+  function storageKey(tableIndex) {
+    return 'flowlens-sort:' + location.pathname + ':' + tableIndex;
+  }
+
+  function sortTable(header, columnIndex) {
+    var direction = header.getAttribute('data-sort-dir') === 'asc' ? 'desc' : 'asc';
+    applySort(header, columnIndex, direction);
+    var tableIndex = Array.from(document.querySelectorAll('table.sortable')).indexOf(header.closest('table'));
+    try {
+      localStorage.setItem(storageKey(tableIndex), columnIndex + ':' + direction);
+    } catch (e) { /* storage unavailable */ }
+  }
+
   function initSortableTables() {
-    const tables = document.querySelectorAll('table.sortable');
-    
-    tables.forEach(table => {
-      const headers = table.querySelectorAll('thead th');
-      
-      headers.forEach((header, index) => {
-        // Make header clickable
-        header.style.cursor = 'pointer';
-        header.style.userSelect = 'none';
-        
-        // Add hover effect
-        header.addEventListener('mouseenter', function() {
-          this.style.opacity = '0.8';
-        });
-        header.addEventListener('mouseleave', function() {
-          this.style.opacity = '';
-        });
-        
-        // Add click handler
+    document.querySelectorAll('table.sortable').forEach(function(table, tableIndex) {
+      var headers = table.querySelectorAll('thead th');
+      headers.forEach(function(header, index) {
+        header.tabIndex = 0;
         header.addEventListener('click', function(e) {
-          // Prevent sorting if the click is on a link inside the header
-          if (e.target.tagName === 'A') return;
-          sortTable(this, index);
+          if (e.target.tagName !== 'A') sortTable(header, index);
         });
-        
-        // Try to restore saved sort state
-        try {
-          const tableId = table.id || table.className.replace(/\s+/g, '_');
-          const savedDir = localStorage.getItem('flowlens-sort-' + tableId + '-' + index);
-          if (savedDir === 'asc' || savedDir === 'desc') {
-            header.setAttribute('data-sort-dir', savedDir);
-            const indicator = document.createElement('span');
-            indicator.className = 'sort-indicator';
-            indicator.style.marginLeft = '0.25em';
-            indicator.style.fontSize = '0.8em';
-            indicator.style.opacity = '0.6';
-            indicator.textContent = savedDir === 'asc' ? '▲' : '▼';
-            header.appendChild(indicator);
+        header.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            sortTable(header, index);
           }
-        } catch (e) {
-          // localStorage might not be available
-        }
+        });
       });
+
+      var saved = null;
+      try {
+        saved = localStorage.getItem(storageKey(tableIndex));
+      } catch (e) { /* storage unavailable */ }
+      var m = saved && saved.match(/^(\d+):(asc|desc)$/);
+      if (m && headers[m[1]]) applySort(headers[m[1]], Number(m[1]), m[2]);
     });
   }
 
-  // Auto-initialize on DOM ready
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initSortableTables);
   } else {
     initSortableTables();
   }
-
-  // Also expose for manual initialization
-  window.initSortableTables = initSortableTables;
-  window.sortTable = sortTable;
 })();

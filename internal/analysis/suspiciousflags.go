@@ -50,18 +50,6 @@ func (SuspiciousFlagsDetector) Analyze(store storage.Storage, cfg config.Analysi
 
 	scans := make(map[scanKey]*scanStats)
 
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
-
 	for _, f := range flows {
 		if f.Protocol != 6 {
 			continue
@@ -79,8 +67,11 @@ func (SuspiciousFlagsDetector) Analyze(store storage.Storage, cfg config.Analysi
 				continue
 			}
 		} else {
-			synfin := flags&0x03 == 0x03
-			synrst := flags&0x06 == 0x06
+			// Flow records OR together the flags of every packet, so a normal
+			// connection shows SYN, FIN and ACK. Only the absence of ACK sets
+			// these probes apart.
+			synfin := flags&0x13 == 0x03   // SYN+FIN without ACK
+			synrst := flags&0x16 == 0x06   // SYN+RST without ACK
 			xmasFlag := flags&0x39 == 0x29 // FIN, PSH, URG, without ACK
 			finonly := flags&0x13 == 0x01  // FIN without SYN and ACK
 
@@ -97,7 +88,7 @@ func (SuspiciousFlagsDetector) Analyze(store storage.Storage, cfg config.Analysi
 			}
 		}
 
-		key := scanKey{srcIP: to16(f.SrcAddr), sType: st}
+		key := scanKey{srcIP: ipKey(f.SrcAddr), sType: st}
 		s, ok := scans[key]
 		if !ok {
 			s = &scanStats{targets: make(map[string]struct{})}

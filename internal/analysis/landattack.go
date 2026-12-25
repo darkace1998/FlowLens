@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/darkace1998/FlowLens/internal/config"
@@ -33,16 +34,12 @@ func (LandAttackDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 	type attackStats struct {
 		Packets uint64
 		Bytes   uint64
-		Port    uint16
 	}
 	attacks := make(map[string]*attackStats)
 
 	for _, f := range flows {
-		// Only consider flows where the IP is the same. Loopback (127.0.0.0/8)
-		// might legitimately communicate with itself, but usually src and dst
-		// IP are both 127.0.0.1. Wait, loopback is normal. Should we exclude 127.0.0.1?
-		// Actually, standard loopback communication (127.0.0.1 to 127.0.0.1) is normal.
-		// Let's exclude loopback addresses from this detection.
+		// Loopback hosts legitimately talk to themselves, and unknown addresses
+		// are not evidence of anything.
 		if len(f.SrcAddr) == 0 || len(f.DstAddr) == 0 {
 			continue
 		}
@@ -62,7 +59,6 @@ func (LandAttackDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 				attacks[ipStr] = &attackStats{
 					Packets: f.Packets,
 					Bytes:   f.Bytes,
-					Port:    f.DstPort, // keep a sample port
 				}
 			}
 		}
@@ -72,10 +68,22 @@ func (LandAttackDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 		return nil
 	}
 
-	now := time.Now()
-	advisories := make([]Advisory, 0, len(attacks))
+	ips := make([]string, 0, len(attacks))
+	for ip := range attacks {
+		ips = append(ips, ip)
+	}
+	sort.Slice(ips, func(i, j int) bool {
+		return attacks[ips[i]].Packets > attacks[ips[j]].Packets
+	})
+	if len(ips) > 10 {
+		ips = ips[:10]
+	}
 
-	for ip, stats := range attacks {
+	now := time.Now()
+	advisories := make([]Advisory, 0, len(ips))
+
+	for _, ip := range ips {
+		stats := attacks[ip]
 		advisories = append(advisories, Advisory{
 			Severity:  CRITICAL,
 			Timestamp: now,

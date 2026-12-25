@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
-	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -24,20 +26,48 @@ import (
 // Version is set at build time via -ldflags.
 var Version = "dev"
 
+const defaultConfigPath = "configs/flowlens.yaml"
+
 func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+// run starts FlowLens and blocks until it is stopped by a signal or a fatal
+// error. It returns the process exit code.
+func run(args []string) int {
 	log := logging.Default()
 
-	// Determine config file path.
-	cfgPath := "configs/flowlens.yaml"
-	if len(os.Args) > 1 {
-		cfgPath = os.Args[1]
+	flags := flag.NewFlagSet("flowlens", flag.ContinueOnError)
+	showVersion := flags.Bool("version", false, "print the version and exit")
+	flags.Usage = func() {
+		fmt.Fprintf(flags.Output(), "Usage: flowlens [-version] [config file]\n\nThe config file defaults to %s.\n", defaultConfigPath)
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if *showVersion {
+		fmt.Printf("FlowLens %s\n", Version)
+		return 0
+	}
+
+	cfgPath := defaultConfigPath
+	switch flags.NArg() {
+	case 0:
+	case 1:
+		cfgPath = flags.Arg(0)
+	default:
+		flags.Usage()
+		return 2
 	}
 
 	// Load configuration.
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		log.Error("Failed to load config: %v", err)
-		os.Exit(1)
+		return 1
 	}
 
 	log.Info("FlowLens %s starting", Version)
@@ -52,7 +82,7 @@ func main() {
 	sqlStore, err := storage.NewSQLiteStore(cfg.Storage.SQLitePath, cfg.Storage.SQLiteRetention, cfg.Storage.PruneInterval)
 	if err != nil {
 		log.Error("Failed to open SQLite store: %v", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		if err := sqlStore.Close(); err != nil {
@@ -74,19 +104,19 @@ func main() {
 		}
 	}
 
-	// Start collector.
+	// fatal receives the errors FlowLens cannot run with, such as a port that is
+	// already in use.
+	fatal := make(chan error, 2)
+
+	// Start collector. The counter handler has to be set before Start.
+	counterStore := collector.NewCounterStore(cfg.Storage.RingBufferDuration)
 	coll := collector.New(cfg.Collector, handler)
+	coll.SetCounterHandler(counterStore.Insert)
 	go func() {
 		if err := coll.Start(); err != nil {
-			log.Error("Collector error: %v", err)
+			fatal <- fmt.Errorf("collector: %w", err)
 		}
 	}()
-
-	// Create sFlow counter store.
-	counterStore := collector.NewCounterStore(cfg.Storage.RingBufferDuration)
-	coll.SetCounterHandler(func(counters []collector.SFlowCounterSample) {
-		counterStore.Insert(counters)
-	})
 
 	// Start additional collector instances from Interfaces config.
 	var captureSources []*capture.Source
@@ -103,22 +133,18 @@ func main() {
 			}(src, ifCfg.Name)
 			log.Info("Started %s capture on %s (%s)", ifCfg.Type, ifCfg.Device, ifCfg.Name)
 		case "netflow", "":
-			// Additional NetFlow/IPFIX listener — parse the listen address.
+			// Additional NetFlow/IPFIX listener.
 			if ifCfg.Listen != "" {
-				extraCfg := cfg.Collector
-				// Parse port from listen address.
-				_, portStr, err := splitHostPort(ifCfg.Listen)
+				host, port, err := ifCfg.ListenAddr()
 				if err != nil {
-					log.Warn("Invalid listen address %q for interface %q: %v", ifCfg.Listen, ifCfg.Name, err)
+					log.Warn("Interface %q: %v", ifCfg.Name, err)
 					continue
 				}
-				port := 0
-				if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port <= 0 {
-					log.Warn("Invalid port %q for interface %q", portStr, ifCfg.Name)
-					continue
-				}
+				extraCfg := cfg.Collector
+				extraCfg.BindAddress = host
 				extraCfg.NetFlowPort = port
 				extraCfg.IPFIXPort = 0
+				extraCfg.SFlowPort = 0
 				extraColl := collector.New(extraCfg, handler)
 				extraCollectors = append(extraCollectors, extraColl)
 				go func(name string) {
@@ -126,7 +152,7 @@ func main() {
 						log.Error("Collector %q error: %v", name, err)
 					}
 				}(ifCfg.Name)
-				log.Info("Started additional collector on %s (%s)", ifCfg.Listen, ifCfg.Name)
+				log.Info("Starting additional collector on %s (%s)", ifCfg.Listen, ifCfg.Name)
 			}
 		}
 	}
@@ -198,17 +224,22 @@ func main() {
 	srv := web.NewServer(cfg.Web, ringBuf, sqlStore, staticDir, engine, geoLookup, captureMgr, counterStore)
 	srv.SetAboutInfo(cfg, Version, time.Now())
 	go func() {
-		if err := srv.Start(); err != nil {
-			log.Error("Web server error: %v", err)
+		if err := srv.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fatal <- fmt.Errorf("web server: %w", err)
 		}
 	}()
 
-	fmt.Printf("FlowLens %s is running. Press Ctrl+C to stop.\n", Version)
-
-	// Wait for shutdown signal.
+	// Wait for a shutdown signal or a fatal error.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	exitCode := 0
+	select {
+	case <-sig:
+	case err := <-fatal:
+		log.Error("Fatal: %v", err)
+		exitCode = 1
+	}
+	signal.Stop(sig) // a second Ctrl+C ends the process immediately
 
 	log.Info("Shutting down…")
 	coll.Stop()
@@ -226,9 +257,5 @@ func main() {
 	}
 
 	log.Info("FlowLens stopped.")
-}
-
-// splitHostPort wraps net.SplitHostPort for address parsing.
-func splitHostPort(addr string) (string, string, error) {
-	return net.SplitHostPort(addr)
+	return exitCode
 }
