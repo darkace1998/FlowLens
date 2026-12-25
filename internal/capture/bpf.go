@@ -1,10 +1,14 @@
 package capture
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/darkace1998/FlowLens/internal/model"
+	"github.com/darkace1998/FlowLens/internal/packet"
 )
 
 // This file implements a pure-Go userspace BPF filter (no libpcap/cgo) so
@@ -12,8 +16,8 @@ import (
 // It supports the common tcpdump subset:
 //
 //	protocol keywords: ip, ip6, arp, tcp, udp, icmp, icmp6
-//	primitives:        host X, net X[/bits], port N, greater N, less N
-//	direction:         src, dst
+//	primitives:        host X, net X[/bits], port N, greater N, less N (inclusive)
+//	direction:         src, dst, src or dst
 //	proto qualifiers:  e.g. "tcp port 80", "udp host 10.0.0.1"
 //	combinators:       and, or, not, parentheses
 //
@@ -28,6 +32,9 @@ const (
 	bpfDirSrc = 1
 	bpfDirDst = 2
 )
+
+// maxBPFLength is the longest accepted filter expression.
+const maxBPFLength = 2048
 
 // bpfPred is a compiled predicate evaluated against a parsed frame.
 type bpfPred func(fi *bpfFrameInfo) bool
@@ -48,6 +55,11 @@ type bpfFrameInfo struct {
 // compileBPF compiles a tcpdump-style filter expression into a predicate over
 // raw Ethernet frames. It returns a descriptive error for unsupported syntax.
 func compileBPF(expr string) (func(frame []byte) bool, error) {
+	// The parser is recursive and a Go stack overflow cannot be recovered, so
+	// bound the input that determines its depth.
+	if len(expr) > maxBPFLength {
+		return nil, fmt.Errorf("bpf: expression is longer than %d characters", maxBPFLength)
+	}
 	tokens := tokenizeBPF(expr)
 	if len(tokens) == 0 {
 		return nil, fmt.Errorf("bpf: empty filter expression")
@@ -100,9 +112,12 @@ type bpfParser struct {
 
 // peek returns the current token lowercased (keywords are case-insensitive),
 // or "" at end of input.
-func (p *bpfParser) peek() string {
-	if p.pos < len(p.tokens) {
-		return strings.ToLower(p.tokens[p.pos])
+func (p *bpfParser) peek() string { return p.peekAt(0) }
+
+// peekAt returns the token n positions ahead, lowercased, or "" past the end.
+func (p *bpfParser) peekAt(n int) string {
+	if p.pos+n < len(p.tokens) {
+		return strings.ToLower(p.tokens[p.pos+n])
 	}
 	return ""
 }
@@ -193,12 +208,13 @@ func (p *bpfParser) parsePrimitive() (bpfPred, error) {
 qualifiers:
 	for {
 		switch tok := p.peek(); tok {
-		case "src":
+		case "src", "dst":
 			p.next()
-			dir |= bpfDirSrc
-		case "dst":
-			p.next()
-			dir |= bpfDirDst
+			dir |= bpfDirection(tok)
+			// "src or dst port 80" is one qualifier, not two expressions.
+			if p.peek() == "or" && bpfDirection(p.peekAt(1)) != 0 {
+				p.next()
+			}
 		case "tcp", "udp", "icmp", "icmp6":
 			if protoQual >= 0 || etherQual >= 0 {
 				return nil, fmt.Errorf("bpf: multiple protocol qualifiers near %q", tok)
@@ -234,6 +250,11 @@ qualifiers:
 		}
 		preds = append(preds, core)
 		return bpfAnd(preds...), nil
+	}
+	if dir != 0 {
+		return nil, fmt.Errorf("bpf: src/dst must be followed by host, net or port")
+	}
+	switch tok {
 	case "":
 		if len(preds) == 0 {
 			return nil, fmt.Errorf("bpf: unexpected end of expression")
@@ -283,6 +304,9 @@ func (p *bpfParser) parseCore(kind string, dir, etherQual int) (bpfPred, error) 
 		}
 		return bpfPortPred(dir, uint16(n)), nil
 	case "greater", "less":
+		if dir != 0 {
+			return nil, fmt.Errorf("bpf: %q cannot be combined with src/dst", kind)
+		}
 		n, err := strconv.ParseUint(val, 10, 32)
 		if err != nil {
 			return nil, fmt.Errorf("bpf: invalid length %q", val)
@@ -290,6 +314,17 @@ func (p *bpfParser) parseCore(kind string, dir, etherQual int) (bpfPred, error) 
 		return bpfLenPred(kind == "greater", uint32(n)), nil
 	}
 	return nil, fmt.Errorf("bpf: unsupported primitive %q", kind)
+}
+
+// bpfDirection returns the direction bit for "src" or "dst", or 0.
+func bpfDirection(tok string) int {
+	switch tok {
+	case "src":
+		return bpfDirSrc
+	case "dst":
+		return bpfDirDst
+	}
+	return 0
 }
 
 // bpfProtoNumber maps a protocol keyword to its IP protocol number.
@@ -465,13 +500,14 @@ func bpfPortPred(dir int, port uint16) bpfPred {
 	}
 }
 
-// bpfLenPred matches the frame length (greater N / less N).
+// bpfLenPred matches the frame length (greater N / less N). Both are
+// inclusive, as in tcpdump.
 func bpfLenPred(greater bool, n uint32) bpfPred {
 	return func(fi *bpfFrameInfo) bool {
 		if greater {
-			return fi.length > int(n)
+			return uint64(fi.length) >= uint64(n)
 		}
-		return fi.length < int(n)
+		return uint64(fi.length) <= uint64(n)
 	}
 }
 
@@ -479,59 +515,48 @@ func bpfLenPred(greater bool, n uint32) bpfPred {
 // walking stacked 802.1Q/802.1ad tags and IPv6 extension headers.
 func parseFrameBPF(frame []byte) *bpfFrameInfo {
 	fi := &bpfFrameInfo{length: len(frame)}
-	if len(frame) < 14 {
+	n, ok := packet.ParseEthernet(frame)
+	fi.etherType = n.EtherType
+	if !ok {
 		return fi
 	}
 
-	fi.etherType = uint16(frame[12])<<8 | uint16(frame[13])
-	offset := 14
-	for fi.etherType == 0x8100 || fi.etherType == 0x88a8 {
-		if len(frame) < offset+4 {
-			return fi // truncated VLAN tag
+	ip := frame[n.Offset:]
+	var l4 []byte
+	switch n.EtherType {
+	case model.EtherTypeIPv4:
+		if len(ip) < model.IPv4MinHeaderSize {
+			return fi
 		}
-		fi.etherType = uint16(frame[offset+2])<<8 | uint16(frame[offset+3])
-		offset += 4
+		ihl := int(ip[0]&0x0f) * 4
+		if ihl < model.IPv4MinHeaderSize || len(ip) < ihl {
+			return fi
+		}
+		fi.proto = ip[9]
+		fi.hasL4 = true
+		fi.srcIP = net.IP(ip[12:16])
+		fi.dstIP = net.IP(ip[16:20])
+		if packet.IPv4FirstFragment(ip) {
+			l4 = ip[ihl:]
+		}
+	case model.EtherTypeIPv6:
+		if len(ip) < model.IPv6HeaderSize {
+			return fi
+		}
+		loc := packet.WalkIPv6(ip)
+		fi.proto = loc.Protocol
+		fi.hasL4 = loc.OK
+		fi.srcIP = net.IP(ip[8:24])
+		fi.dstIP = net.IP(ip[24:40])
+		if loc.OK && loc.FirstFragment {
+			l4 = ip[loc.Offset:]
+		}
 	}
 
-	switch fi.etherType {
-	case 0x0800: // IPv4
-		if len(frame) < offset+20 {
-			return fi
-		}
-		ihl := int(frame[offset]&0x0f) * 4
-		if ihl < 20 || len(frame) < offset+ihl {
-			return fi
-		}
-		fi.proto = frame[offset+9]
-		fi.hasL4 = true
-		fi.srcIP = net.IP(frame[offset+12 : offset+16])
-		fi.dstIP = net.IP(frame[offset+16 : offset+20])
-		l4 := frame[offset+ihl:]
-		if (fi.proto == 6 || fi.proto == 17) && len(l4) >= 4 {
-			fi.srcPort = uint16(l4[0])<<8 | uint16(l4[1])
-			fi.dstPort = uint16(l4[2])<<8 | uint16(l4[3])
-			fi.hasPorts = true
-		}
-	case 0x86DD: // IPv6
-		if len(frame) < offset+40 {
-			return fi
-		}
-		nh, l4off, ok := ipv6L4Offset(frame[offset:])
-		if !ok {
-			nh = frame[offset+6]
-		}
-		fi.proto = nh
-		fi.hasL4 = ok
-		fi.srcIP = net.IP(frame[offset+8 : offset+24])
-		fi.dstIP = net.IP(frame[offset+24 : offset+40])
-		if ok {
-			l4 := frame[offset+l4off:]
-			if (nh == 6 || nh == 17) && len(l4) >= 4 {
-				fi.srcPort = uint16(l4[0])<<8 | uint16(l4[1])
-				fi.dstPort = uint16(l4[2])<<8 | uint16(l4[3])
-				fi.hasPorts = true
-			}
-		}
+	if (fi.proto == model.ProtoTCP || fi.proto == model.ProtoUDP) && len(l4) >= 4 {
+		fi.srcPort = binary.BigEndian.Uint16(l4[0:2])
+		fi.dstPort = binary.BigEndian.Uint16(l4[2:4])
+		fi.hasPorts = true
 	}
 	return fi
 }

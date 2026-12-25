@@ -1,5 +1,7 @@
 # Default values for the FlowLens Helm chart.
 
+# Keep this at 1: every replica has its own in-memory view, and the SQLite
+# database cannot be shared.
 replicaCount: 1
 
 image:
@@ -32,6 +34,8 @@ securityContext:
       - ALL
 
 service:
+  # Network devices outside the cluster need LoadBalancer or NodePort to reach
+  # the UDP collector ports.
   type: ClusterIP
   webPort: 8080
   netflowPort: 2055
@@ -57,6 +61,7 @@ resources:
     cpu: 250m
     memory: 128Mi
 
+# Without persistence, data lives in an emptyDir and is lost with the pod.
 persistence:
   data:
     enabled: true
@@ -91,5 +96,15 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# FlowLens application config overrides (merged into the default config file).
+# FlowLens configuration, in the format of configs/flowlens.yaml. Settings you
+# leave out keep their defaults. It is stored in a Secret because it may contain
+# web.password or a webhook token. The ports, web.listen and the ./data and
+# ./captures paths are used by the chart, so leave those at their defaults.
+# Example:
+#   config:
+#     web:
+#       username: admin
+#       password: change-me
+#     analysis:
+#       scan_threshold: 1000
 config: {}

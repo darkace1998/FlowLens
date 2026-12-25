@@ -6,6 +6,7 @@ import (
 
 	"github.com/darkace1998/FlowLens/internal/config"
 	"github.com/darkace1998/FlowLens/internal/logging"
+	"github.com/darkace1998/FlowLens/internal/model"
 	"github.com/darkace1998/FlowLens/internal/storage"
 
 	"github.com/darkace1998/FlowLens/internal/util"
@@ -84,11 +85,11 @@ func (DNSVolume) Analyze(store storage.Storage, cfg config.AnalysisConfig) []Adv
 			Timestamp: now,
 			Title:     "High DNS Query Rate",
 			Description: fmt.Sprintf(
-				"%.0f DNS flows/min detected (%d total DNS flows, %s bytes, %s packets in last %s). "+
+				"%.0f DNS flows/min detected (%d total DNS flows, %s, %s packets in last %s). "+
 					"Threshold: %d flows/min.",
 				dnsRatePerMin, dnsFlows,
 				util.FormatBytes(dnsBytes), util.FormatCount(dnsPackets),
-				formatWindowShort(queryWindow(cfg)),
+				model.FormatDurationShort(queryWindow(cfg)),
 				int(rateThresh),
 			),
 			Action: dnsRateAction(sev),

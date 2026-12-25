@@ -128,21 +128,21 @@ Query params:
 | Param | Type | Description |
 |---|---|---|
 | `page` | int | Page number (default: `1`) |
-| `src_ip` | string | Source IP filter |
-| `dst_ip` | string | Destination IP filter |
-| `ip` | string | Source-or-destination IP filter |
+| `src_ip` | string | Source filter: an IP, a prefix (`10.0.1`) or a CIDR (`10.0.0.0/8`) |
+| `dst_ip` | string | Destination filter, same forms |
+| `ip` | string | Source-or-destination filter, same forms |
 | `port` | string | Source-or-destination port filter |
-| `protocol` | string | Protocol filter (for example `TCP`, `UDP`) |
+| `protocol` | string | Protocol name or number (for example `TCP`, `17`) |
 | `app_proto` | string | Application protocol filter (e.g., `DNS`, `HTTPS`) |
 | `app_cat` | string | Application category filter (e.g., `Network Services`) |
-| `start` | string | Start timestamp filter (RFC3339) |
-| `end` | string | End timestamp filter (RFC3339) |
+| `start` | string | Start timestamp (RFC3339, or `YYYY-MM-DDTHH:MM` in UTC) |
+| `end` | string | End timestamp, same forms |
 | `bytes_min` | int | Minimum bytes filter |
 | `bytes_max` | int | Maximum bytes filter |
-| `tcp_flags` | string | TCP flags filter |
+| `tcp_flags` | string | Flags that must all be set: names (`SYN,ACK`) or hex (`0x12`) |
 | `tos` | int | Type of Service (ToS) / DSCP filter |
-| `in_iface` | string | Input interface index filter |
-| `out_iface` | string | Output interface index filter |
+| `in_iface` | string | Input interface: index or a name from `collector.interface_names` |
+| `out_iface` | string | Output interface, same forms |
 | `src_as` | int | Source ASN filter |
 | `dst_as` | int | Destination ASN filter |
 | `src_mac` | string | Source MAC address filter |
@@ -159,7 +159,9 @@ Query params:
 | `jitter_max` | int | Maximum jitter filter (microseconds) |
 | `mos_min` | float | Minimum MOS (Mean Opinion Score) filter |
 
-*Note: Extended `APIFlow` fields (e.g., NAT, IPv6, ICMP, and TCP details) are omitted from JSON responses when empty.*
+An invalid value (for example `bytes_min=lots`) returns `400 Bad Request` naming the parameter.
+
+*Note: Extended `APIFlow` fields (e.g., NAT, IPv6, and TCP details) are omitted from JSON responses when empty. `icmp_type` and `icmp_code` are present for every ICMP and ICMPv6 flow, including the value `0`, and absent otherwise.*
 
 **Example Response:**
 
@@ -238,7 +240,7 @@ This endpoint does not accept any query parameters.
 
 ### `GET /api/sessions`
 
-Bidirectional session aggregation with packet/byte stats and quality fields.
+Bidirectional session aggregation with packet/byte stats and quality fields, sorted by bytes.
 
 This endpoint does not accept any query parameters.
 
@@ -267,7 +269,7 @@ This endpoint does not accept any query parameters.
       "retrans": 1,
       "ooo": 0,
       "loss": 0,
-      "tcp_flags": "S,A,P,F"
+      "tcp_flags": "FIN SYN PSH ACK"
     }
   ]
 }
@@ -316,11 +318,11 @@ Form values:
 
 | Param | Type | Description |
 |---|---|---|
-| `device` | string | **Required**. The network device to capture from. |
+| `device` | string | **Required**. The network device to capture from. Must be listed in `capture.interfaces`. |
 | `bpf` | string | Optional BPF filter. |
 | `csrf_token` | string | **Required**. Anti-CSRF token. |
 
-Returns a redirect to `/capture` or an HTTP error on failure.
+Returns a redirect to `/capture`, `403` if the device is not listed in `capture.interfaces`, `400` for an invalid device or filter, or another HTTP error.
 
 ### `POST /capture/stop`
 
@@ -333,7 +335,7 @@ Form values:
 | `id` | string | **Required**. The session ID to stop. |
 | `csrf_token` | string | **Required**. Anti-CSRF token. |
 
-Returns a redirect to `/capture` or an HTTP error on failure.
+Returns a redirect to `/capture`, or `404` if there is no such session.
 
 ### `GET /flows/export`
 
@@ -358,7 +360,7 @@ Form values:
 | `name` | string | **Required**. The name of the preset to delete. |
 | `csrf_token` | string | **Required**. Anti-CSRF token. |
 
-Returns an HTTP 303 See Other redirect to `/flows` with an optional `preset_err` query parameter indicating success or failure.
+Returns an HTTP 303 See Other redirect to `/flows?preset=<result>`, where the result is `deleted`, `notfound` or `failed`.
 
 ### `GET /flows/filter-preset/load`
 
@@ -370,11 +372,11 @@ Query params:
 |---|---|---|
 | `name` | string | **Required**. The name of the preset to load. |
 
-Returns an HTTP 303 See Other redirect to `/flows?{preset_filters}`. If the preset is not found or an error occurs, it redirects to `/flows` with a `preset_err` query parameter.
+Returns an HTTP 303 See Other redirect to `/flows?{preset_filters}`. If the preset is not found or an error occurs, it redirects to `/flows?preset=notfound` or `/flows?preset=failed`.
 
 ### `POST /flows/filter-preset/save`
 
-Saves a new filter preset or overwrites an existing one. This endpoint is meant to be called from the web UI and uses form submissions.
+Saves a new filter preset. An existing preset is never overwritten; delete it first. This endpoint is meant to be called from the web UI and uses form submissions.
 
 Form values:
 
@@ -382,11 +384,12 @@ Form values:
 |---|---|---|
 | `name` | string | **Required**. The name of the preset. |
 | `description` | string | Optional description of the preset. |
+| _filters_ | string | The filters to save, using the parameter names of `GET /api/flows`. At least one is required. |
 | `csrf_token` | string | **Required**. Anti-CSRF token. |
 
-*Note: All query parameters present in the request URL (except `preset_err`, `save_preset`, `load_preset`, and `delete_preset`) are saved as the filter string for the preset.*
+*Note: Other parameters are ignored. Up to 100 presets can be stored; names and descriptions are limited to 200 characters.*
 
-Returns a redirect to `/flows` with an optional `preset_err` query parameter indicating success or failure.
+Returns a redirect to `/flows?preset=<result>`, where the result is `saved`, `name` (missing), `toolong`, `empty`, `duplicate`, `limit` or `failed`.
 
 ### `GET /healthz`
 
@@ -411,10 +414,10 @@ Form values:
 
 | Param | Type | Description |
 |---|---|---|
-| `pcap` | file | **Required**. The PCAP file to import. |
+| `pcap` | file | **Required**. The PCAP file to import (classic pcap, up to 200 MB). |
 | `csrf_token` | string | **Required**. Anti-CSRF token. |
 
-Returns a redirect to `/sessions` or an HTTP error on failure.
+Returns a redirect to `/sessions?imported=<packets>`, `413` if the file is too large, or another HTTP error. The redirect also carries `shifted=1` if old timestamps were moved to the present, and `truncated=1` if the file was damaged or too long and only its first part was imported.
 
 ### `GET /ping`
 
@@ -426,23 +429,21 @@ Simple ping endpoint to check if the server is running. Returns `pong`.
 
 ### `GET /reports/export`
 
-Exports filtered reports in CSV or JSON format.
+Exports a report in CSV or JSON format.
 
 Query params:
 
 | Param | Type | Description |
 |---|---|---|
 | `format` | string | Output format: `csv` or `json` (default: `csv`). CSV output returns a standard comma-separated text file with headers. JSON output returns an array of objects. |
-| `start` | string | Start timestamp (`YYYY-MM-DDTHH:MM`) |
-| `end` | string | End timestamp (`YYYY-MM-DDTHH:MM`) |
-| `src_ip` | string | Source IP filter |
-| `dst_ip` | string | Destination IP filter |
-| `protocol` | string | Protocol filter |
-| `group_by` | string | Grouping field (e.g. `app_proto`, `src_ip`) (default: `app_proto`) |
+| `start` | string | **Required**. Start timestamp (RFC3339, or `YYYY-MM-DDTHH:MM` in UTC) |
+| `end` | string | **Required**. End timestamp, same forms |
+| `group_by` | string | `app_proto` (default), `app_category`, `protocol`, `src_addr`, `dst_addr`, `dst_port`, `src_as` or `dst_as` |
+| `metric` | string | Order rows by `bytes` (default), `packets` or `flows`. At most 100 rows are returned. |
 
 ## Webhooks
 
-When `analysis.webhook_url` is configured, FlowLens will send new advisories to the configured URL via HTTP POST. The payload is sent as `application/json`. The `severity` field uses exact uppercase strings: `"INFO"`, `"WARNING"`, or `"CRITICAL"`.
+When `analysis.webhook_url` is configured, FlowLens sends new advisories, and advisories whose severity has risen, to the configured URL via HTTP POST. An advisory that stays active is not sent again. The payload is sent as `application/json`. The `severity` field uses exact uppercase strings: `"INFO"`, `"WARNING"`, or `"CRITICAL"`.
 
 **Example Payload:**
 

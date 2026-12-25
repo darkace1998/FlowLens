@@ -37,7 +37,7 @@
     {{template "content" .}}
   </main>
   <footer>
-    <p>FlowLens — Lightweight NetFlow Analyzer</p>
+    <p>FlowLens — Lightweight NetFlow Analyzer · All times are UTC</p>
   </footer>
   <script>
   function toggleDarkMode(){
@@ -53,6 +53,15 @@
       var expanded=this.getAttribute('aria-expanded')==='true';
       this.setAttribute('aria-expanded',String(!expanded));
     });}
+    // Mark the current page in the navigation
+    document.querySelectorAll('.nav-links a').forEach(function(a){
+      if(a.getAttribute('href')===location.pathname)a.setAttribute('aria-current','page');
+    });
+    // Hide the spinner when returning with the browser's back button
+    window.addEventListener('pageshow',function(){
+      var overlay=document.getElementById('loading-overlay');
+      if(overlay){overlay.classList.remove('active');overlay.setAttribute('aria-hidden','true');}
+    });
     // Show loading spinner on form submissions and slow navigations
     document.querySelectorAll('form').forEach(function(f){
       f.addEventListener('submit',function(){

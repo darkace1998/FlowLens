@@ -1,8 +1,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"strconv"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -21,11 +25,15 @@ type Config struct {
 type CollectorConfig struct {
 	NetFlowPort    int               `yaml:"netflow_port"`
 	IPFIXPort      int               `yaml:"ipfix_port"`
-	SFlowPort      int               `yaml:"sflow_port"` // UDP port for sFlow v5 (default: 6343)
-	BufferSize     int               `yaml:"buffer_size"`
+	SFlowPort      int               `yaml:"sflow_port"`      // UDP port for sFlow v5 (default: 6343)
+	BufferSize     int               `yaml:"buffer_size"`     // kernel UDP receive buffer; values up to 65535 keep the OS default
 	RateLimit      int               `yaml:"rate_limit"`      // max packets per second per source IP (0 = unlimited)
 	InterfaceNames map[string]string `yaml:"interface_names"` // ifIndex → human-readable name (e.g. "1": "eth0")
 	Interfaces     []InterfaceConfig `yaml:"interfaces"`      // multiple collector instances bound to different addresses
+
+	// BindAddress restricts the listeners to one local IP (empty = all). It is
+	// derived from Interfaces[].Listen rather than set in YAML.
+	BindAddress string `yaml:"-"`
 }
 
 // InterfaceConfig defines a single collector listener bound to a specific address/port.
@@ -147,5 +155,111 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("parsing config file: %w", err)
 	}
 
+	if err := cfg.Validate(); err != nil {
+		return cfg, fmt.Errorf("invalid configuration: %w", err)
+	}
+
 	return cfg, nil
+}
+
+// Validate reports every setting that would make FlowLens misbehave, so
+// mistakes surface at startup instead of as a crash or a silently disabled
+// feature later on.
+func (c Config) Validate() error {
+	var errs []error
+	fail := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf(format, args...))
+	}
+
+	for _, p := range []struct {
+		key  string
+		port int
+	}{
+		{"collector.netflow_port", c.Collector.NetFlowPort},
+		{"collector.ipfix_port", c.Collector.IPFIXPort},
+		{"collector.sflow_port", c.Collector.SFlowPort},
+	} {
+		if p.port < 0 || p.port > 65535 {
+			fail("%s must be between 0 and 65535, got %d", p.key, p.port)
+		}
+	}
+	if c.Collector.RateLimit < 0 {
+		fail("collector.rate_limit must not be negative, got %d", c.Collector.RateLimit)
+	}
+	for i, ifc := range c.Collector.Interfaces {
+		if err := ifc.validate(); err != nil {
+			fail("collector.interfaces[%d] (%s): %w", i, ifc.Name, err)
+		}
+	}
+
+	for _, d := range []struct {
+		key   string
+		value time.Duration
+	}{
+		{"storage.ring_buffer_duration", c.Storage.RingBufferDuration},
+		{"storage.sqlite_retention", c.Storage.SQLiteRetention},
+		{"storage.prune_interval", c.Storage.PruneInterval},
+		{"analysis.interval", c.Analysis.Interval},
+	} {
+		if d.value <= 0 {
+			fail("%s must be a positive duration such as \"60s\", got %s", d.key, d.value)
+		}
+	}
+	if c.Storage.SQLitePath == "" {
+		fail("storage.sqlite_path must not be empty")
+	}
+	if c.Analysis.TopTalkersCount < 0 {
+		fail("analysis.top_talkers_count must not be negative, got %d", c.Analysis.TopTalkersCount)
+	}
+	if u := c.Analysis.WebhookURL; u != "" {
+		if parsed, err := url.Parse(u); err != nil || parsed.Host == "" ||
+			(parsed.Scheme != "http" && parsed.Scheme != "https") {
+			// The URL may embed a token, so it is not echoed back.
+			fail("analysis.webhook_url must be an absolute http:// or https:// URL")
+		}
+	}
+
+	if (c.Web.Username == "") != (c.Web.Password == "") {
+		fail("web.username and web.password must be set together; authentication would be disabled")
+	}
+	if (c.Web.TLSCert == "") != (c.Web.TLSKey == "") {
+		fail("web.tls_cert and web.tls_key must be set together; HTTPS would be disabled")
+	}
+
+	return errors.Join(errs...)
+}
+
+// validate checks a single additional collector instance.
+func (ifc InterfaceConfig) validate() error {
+	switch ifc.Type {
+	case "mirror", "tap":
+		if ifc.Device == "" {
+			return fmt.Errorf("type %q requires a device", ifc.Type)
+		}
+	case "netflow", "":
+		_, _, err := ifc.ListenAddr()
+		return err
+	default:
+		return fmt.Errorf("unknown type %q (expected netflow, mirror or tap)", ifc.Type)
+	}
+	return nil
+}
+
+// ListenAddr splits Listen into an optional bind IP and a port.
+func (ifc InterfaceConfig) ListenAddr() (host string, port int, err error) {
+	if ifc.Listen == "" {
+		return "", 0, errors.New("listen address is required, e.g. \":9996\"")
+	}
+	host, portStr, err := net.SplitHostPort(ifc.Listen)
+	if err != nil {
+		return "", 0, fmt.Errorf("listen address: %w", err)
+	}
+	if host != "" && net.ParseIP(host) == nil {
+		return "", 0, fmt.Errorf("listen address %q: host must be an IP address", ifc.Listen)
+	}
+	port, err = strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("listen address %q: port must be between 1 and 65535", ifc.Listen)
+	}
+	return host, port, nil
 }

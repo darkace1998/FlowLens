@@ -590,3 +590,55 @@ func TestFormatTCPFlags(t *testing.T) {
 		}
 	}
 }
+
+func tcpPacket(seq uint32, flags uint8, payload int) Flow {
+	return Flow{
+		SrcAddr: net.IPv4(10, 0, 0, 1), DstAddr: net.IPv4(10, 0, 0, 2),
+		SrcPort: 1000, DstPort: 80, Protocol: ProtoTCP, Packets: 1,
+		TCPSeqNum: seq, TCPFlags: flags,
+		IPHeaderLength: 20, TCPHeaderLength: 32, Bytes: uint64(52 + payload),
+	}
+}
+
+func TestDetectRetransmissionsEdgeCases(t *testing.T) {
+	const syn, ack = 0x02, 0x10
+	tests := []struct {
+		name  string
+		flows []Flow
+		want  []uint32
+	}{
+		{"sequence wraparound", []Flow{
+			tcpPacket(0xFFFFFF00, ack, 0x200), tcpPacket(0x100, ack, 100), tcpPacket(0x100, ack, 100),
+		}, []uint32{0, 0, 1}},
+		{"pure ACKs with TCP options", []Flow{
+			tcpPacket(500, ack, 0), tcpPacket(500, ack, 0), tcpPacket(500, ack, 0),
+		}, []uint32{0, 0, 0}},
+		{"port reuse with a lower sequence number", []Flow{
+			tcpPacket(900000, syn, 0), tcpPacket(900001, ack, 100),
+			tcpPacket(1000, syn, 0), tcpPacket(1001, ack, 100),
+		}, []uint32{0, 0, 0, 0}},
+		{"retransmitted SYN", []Flow{
+			tcpPacket(1000, syn, 0), tcpPacket(1000, syn, 0),
+		}, []uint32{0, 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			DetectRetransmissions(tt.flows)
+			for i, want := range tt.want {
+				if got := tt.flows[i].Retransmissions; got != want {
+					t.Errorf("packet %d: Retransmissions = %d, want %d", i, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatNATEvents(t *testing.T) {
+	for event, want := range map[uint32]string{
+		0: "—", 1: "Create", 2: "Delete", 3: "Addresses Exhausted", 5: "NAT44 Session Delete", 99: "Event(99)",
+	} {
+		if got := FormatNATEvents(event); got != want {
+			t.Errorf("FormatNATEvents(%d) = %q, want %q", event, got, want)
+		}
+	}
+}

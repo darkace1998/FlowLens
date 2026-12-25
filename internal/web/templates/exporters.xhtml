@@ -23,7 +23,7 @@
     <tbody>
       {{range .Exporters}}
       <tr>
-        <td><a href="/flows?ip={{.IP}}">{{.IP}}</a></td>
+        <td>{{if eq .IP "unknown"}}{{.IP}}{{else}}<a href="/flows?exporter={{urlquery .IP}}">{{.IP}}</a>{{end}}</td>
         <td>{{formatBytes .Bytes}}</td>
         <td>{{formatPkts .Packets}}</td>
         <td>{{.FlowCount}}</td>

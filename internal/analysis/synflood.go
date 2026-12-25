@@ -99,7 +99,7 @@ func (SYNFloodDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig
 			Timestamp: now,
 			Title:     fmt.Sprintf("SYN Flood Attack: %s", r.dstIP),
 			Description: fmt.Sprintf(
-				"%s received %s TCP SYN packets (%s bytes) from %d unique sources. "+
+				"%s received %s TCP SYN packets (%s) from %d unique sources. "+
 					"This strongly indicates a TCP SYN flood attack.",
 				r.dstIP, util.FormatCount(r.stats.packets), util.FormatBytes(r.stats.bytes), len(r.stats.sources),
 			),

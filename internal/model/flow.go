@@ -52,10 +52,10 @@ type Flow struct {
 	AppCat          string  // traffic category (e.g. "Web", "Email")
 	RTTMicros       int64   // round-trip time in microseconds (0 = unknown)
 	ThroughputBPS   float64 // throughput in bits per second (0 = unknown)
-	Retransmissions uint32  // TCP retransmission count (from IPFIX IE 321 or heuristic)
+	Retransmissions uint32  // TCP retransmission count (derived from TCP sequence numbers in packet captures)
 	OutOfOrder      uint32  // TCP out-of-order segment count
 	PacketLoss      uint32  // estimated packet loss count
-	JitterMicros    int64   // inter-packet jitter in microseconds (from IPFIX IE 387 or estimated)
+	JitterMicros    int64   // inter-packet jitter in microseconds (from IPFIX IEs 385–387)
 	MOS             float32 // Mean Opinion Score (1.0–4.41, 0 = not computed)
 
 	// Layer-2 fields
@@ -64,32 +64,32 @@ type Flow struct {
 	VLAN      uint16           // 802.1Q VLAN ID (0 = untagged)
 	EtherType uint16           // Ethernet type field (0x0800=IPv4, 0x86DD=IPv6, etc.)
 
-	// TCP sequence tracking (populated by PCAP decoder, zero for NetFlow/IPFIX)
+	// TCP sequence tracking (from captured packets, or exporters that send IE 184)
 	TCPSeqNum uint32 // TCP sequence number (used for retransmission detection)
 
 	// NAT fields (RFC 8158 for IPFIX, vendor-specific for NetFlow v9)
-	NatSrcAddr   net.IP    // Translated source IP address by NAT
-	NatDstAddr   net.IP    // Translated destination IP address by NAT
-	NatSrcPort   uint16    // Translated source port number by NAT
-	NatDstPort   uint16    // Translated destination port number by NAT
-	NatEvents    uint32    // Events related to Network Address Translation
+	NatSrcAddr net.IP // Translated source IP address by NAT
+	NatDstAddr net.IP // Translated destination IP address by NAT
+	NatSrcPort uint16 // Translated source port number by NAT
+	NatDstPort uint16 // Translated destination port number by NAT
+	NatEvents  uint32 // NAT event type (IANA natEvent registry, RFC 8158)
 
 	// IPv6-specific fields
 	IPv6FlowLabel uint32 // Label field from IPv6 header, used to classify flows
 
 	// Network addressing fields
-	SrcMask      uint8 // Network mask for source address (useful for summarization)
-	DstMask      uint8 // Network mask for destination address (useful for summarization)
-	IsMulticast  bool  // Indicates whether the flow is multicast
+	SrcMask     uint8 // Network mask for source address (useful for summarization)
+	DstMask     uint8 // Network mask for destination address (useful for summarization)
+	IsMulticast bool  // Indicates whether the flow is multicast
 
 	// ICMP protocol fields
 	ICMPType uint8 // Type of ICMP message (e.g., Echo Request, Echo Reply, Destination Unreachable)
 	ICMPCode uint8 // ICMP code for error messaging and operational information
 
 	// IP header details
-	IPTotalLength uint16 // Length of the IP packet in bytes
-	IPHeaderLength uint8 // Length of the IP header
-	TTL          uint8 // Time To Live for the packet
+	IPTotalLength  uint16 // Length of the IP packet in bytes
+	IPHeaderLength uint8  // Length of the IP header
+	TTL            uint8  // Time To Live for the packet
 
 	// UDP-specific fields
 	UDPLength uint16 // Length of the UDP payload
@@ -104,8 +104,12 @@ type Flow struct {
 	SysInitTime time.Time // System initialization time, can be used for timing analysis
 
 	// TCP details
-	TCPAckNum    uint32 // Acknowledgment number in a TCP connection
+	TCPAckNum     uint32 // Acknowledgment number in a TCP connection
 	TCPWindowSize uint16 // Window size in a TCP connection, indicating the scale of received data buffering
+
+	// TCPHeaderLength is the TCP header length in bytes including options. It is
+	// only known when the packet itself was decoded (0 = unknown) and is not stored.
+	TCPHeaderLength uint8
 }
 
 // CalcThroughput computes and stores ThroughputBPS from Bytes and Duration.
@@ -268,18 +272,18 @@ func StitchFlows(flows []Flow) {
 // seen for the same directed connection. Flows are modified in place.
 func DetectRetransmissions(flows []Flow) {
 	const (
-		tcpFlagFIN      = 0x01 // TCP FIN flag
-		tcpFlagSYN      = 0x02 // TCP SYN flag
-		tcpFlagSYNorFIN = tcpFlagSYN | tcpFlagFIN
+		tcpFlagFIN = 0x01
+		tcpFlagSYN = 0x02
 	)
 
 	type connKey struct {
 		src, dst         string
 		srcPort, dstPort uint16
 	}
-	// Track the maximum sequence number + payload seen per directed connection.
 	type seqState struct {
-		maxSeqEnd uint64 // highest (seqNum + payloadLen) observed
+		maxEnd uint32 // highest sequence number (exclusive end) seen
+		synSeq uint32 // initial sequence number of the current connection
+		hasSYN bool
 	}
 	conns := make(map[connKey]*seqState)
 
@@ -293,45 +297,60 @@ func DetectRetransmissions(flows []Flow) {
 			srcPort: f.SrcPort, dstPort: f.DstPort,
 		}
 
-		// Estimate TCP payload length from total IP length minus headers.
-		// Each PCAP flow has Bytes == IP total length and Packets == 1.
-		// Choose the correct header size based on EtherType.
-		var headerLen uint64
-		switch f.EtherType {
-		case EtherTypeIPv6:
-			headerLen = MinIPv6AndTCPHeaderSize
-		default: // IPv4 or unknown
-			headerLen = MinIPv4AndTCPHeaderSize
+		// Sequence space covered by this segment. SYN and FIN each consume one
+		// sequence number; a pure ACK consumes none.
+		segLen := tcpPayloadLen(f)
+		if f.TCPFlags&tcpFlagSYN != 0 {
+			segLen++
 		}
-		var payloadLen uint64
-		if f.Bytes > headerLen {
-			payloadLen = f.Bytes - headerLen
+		if f.TCPFlags&tcpFlagFIN != 0 {
+			segLen++
 		}
-		seqEnd := uint64(f.TCPSeqNum) + payloadLen
-		// SYN and FIN each consume one sequence number.
-		if f.TCPFlags&tcpFlagSYNorFIN != 0 {
-			seqEnd++
-		}
+		seqEnd := f.TCPSeqNum + segLen // wraps modulo 2^32, as TCP does
 
+		isSYN := f.TCPFlags&tcpFlagSYN != 0
 		st, ok := conns[ck]
-		if !ok {
-			conns[ck] = &seqState{maxSeqEnd: seqEnd}
+		// A SYN with a different initial sequence number means the port pair was
+		// reused for a new connection, so the old state no longer applies.
+		if !ok || (isSYN && (!st.hasSYN || st.synSeq != f.TCPSeqNum)) {
+			conns[ck] = &seqState{maxEnd: seqEnd, synSeq: f.TCPSeqNum, hasSYN: isSYN}
 			continue
 		}
 
-		// A retransmission: the sequence number is below the highest seen end
-		// and the packet carries data (or SYN/FIN). Pure ACKs (no payload,
-		// no SYN/FIN) are excluded.
-		if payloadLen > 0 || f.TCPFlags&tcpFlagSYNorFIN != 0 {
-			if uint64(f.TCPSeqNum) < st.maxSeqEnd {
-				f.Retransmissions = 1
-			}
+		if segLen > 0 && seqLess(f.TCPSeqNum, st.maxEnd) {
+			f.Retransmissions = 1
 		}
-
-		if seqEnd > st.maxSeqEnd {
-			st.maxSeqEnd = seqEnd
+		if seqLess(st.maxEnd, seqEnd) {
+			st.maxEnd = seqEnd
 		}
 	}
+}
+
+// seqLess reports whether TCP sequence number a precedes b, using RFC 1982
+// serial-number arithmetic so comparisons survive 32-bit wraparound.
+func seqLess(a, b uint32) bool {
+	return int32(a-b) < 0
+}
+
+// tcpPayloadLen returns the TCP payload size of a single-packet flow, whose
+// Bytes field holds the IP packet length. Real header lengths are used when the
+// decoder recorded them; otherwise minimum header sizes are assumed.
+func tcpPayloadLen(f *Flow) uint32 {
+	ipHdr := uint64(f.IPHeaderLength)
+	if ipHdr == 0 {
+		ipHdr = IPv4MinHeaderSize
+		if f.EtherType == EtherTypeIPv6 {
+			ipHdr = IPv6HeaderSize
+		}
+	}
+	tcpHdr := uint64(f.TCPHeaderLength)
+	if tcpHdr == 0 {
+		tcpHdr = TCPMinHeaderSize
+	}
+	if f.Bytes <= ipHdr+tcpHdr {
+		return 0
+	}
+	return uint32(f.Bytes - ipHdr - tcpHdr)
 }
 
 // Classify populates AppProto and AppCat using port-based heuristic detection,
@@ -645,27 +664,38 @@ func FormatEtherType(et uint16) string {
 	}
 }
 
-// FormatNATEvents returns a human-readable representation of NAT events.
-func FormatNATEvents(events uint32) string {
-	if events == 0 {
+// natEventNames maps the IANA natEvent registry (RFC 8158 §4.3) to names. The
+// values are an enumeration, not a bitmask.
+var natEventNames = map[uint32]string{
+	1:  "Create",
+	2:  "Delete",
+	3:  "Addresses Exhausted",
+	4:  "NAT44 Session Create",
+	5:  "NAT44 Session Delete",
+	6:  "NAT64 Session Create",
+	7:  "NAT64 Session Delete",
+	8:  "NAT44 BIB Create",
+	9:  "NAT44 BIB Delete",
+	10: "NAT64 BIB Create",
+	11: "NAT64 BIB Delete",
+	12: "Ports Exhausted",
+	13: "Quota Exceeded",
+	14: "Address Binding Create",
+	15: "Address Binding Delete",
+	16: "Port Block Allocation",
+	17: "Port Block De-allocation",
+	18: "Threshold Reached",
+}
+
+// FormatNATEvents returns a human-readable name for a natEvent value.
+func FormatNATEvents(event uint32) string {
+	if event == 0 {
 		return "—"
 	}
-	
-	var parts []string
-	// Common NAT event types (based on RFC 8158 and common implementations)
-	if events&0x01 != 0 {
-		parts = append(parts, "Create")
+	if name, ok := natEventNames[event]; ok {
+		return name
 	}
-	if events&0x02 != 0 {
-		parts = append(parts, "Delete")
-	}
-	if events&0x04 != 0 {
-		parts = append(parts, "Update")
-	}
-	if len(parts) == 0 {
-		return fmt.Sprintf("0x%08X", events)
-	}
-	return strings.Join(parts, ",")
+	return fmt.Sprintf("Event(%d)", event)
 }
 
 // FormatICMPType returns a human-readable name for ICMP type.
@@ -693,10 +723,19 @@ func FormatICMPType(t uint8) string {
 		return "Information Request"
 	case 16:
 		return "Information Reply"
+	case 128:
+		return "Echo Request (v6)"
+	case 129:
+		return "Echo Reply (v6)"
+	case 133:
+		return "Router Solicitation"
+	case 134:
+		return "Router Advertisement"
+	case 135:
+		return "Neighbor Solicitation"
+	case 136:
+		return "Neighbor Advertisement"
 	default:
-		if t == 0 {
-			return "—"
-		}
 		return fmt.Sprintf("Type(%d)", t)
 	}
 }
@@ -706,12 +745,10 @@ func FormatICMPCode(t, code uint8) string {
 	if code == 0 {
 		return "—"
 	}
-	
+
 	switch t {
 	case 3: // Destination Unreachable
 		switch code {
-		case 0:
-			return "Net Unreachable"
 		case 1:
 			return "Host Unreachable"
 		case 2:
@@ -727,8 +764,6 @@ func FormatICMPCode(t, code uint8) string {
 		}
 	case 5: // Redirect
 		switch code {
-		case 0:
-			return "Net Redirect"
 		case 1:
 			return "Host Redirect"
 		case 2:
@@ -740,8 +775,6 @@ func FormatICMPCode(t, code uint8) string {
 		}
 	case 11: // Time Exceeded
 		switch code {
-		case 0:
-			return "TTL Expired in Transit"
 		case 1:
 			return "Fragment Reassembly Time Exceeded"
 		default:

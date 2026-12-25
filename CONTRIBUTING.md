@@ -114,6 +114,7 @@ internal/
 ├── geo/          # GeoIP lookup
 ├── logging/      # Structured logger
 ├── model/        # Flow struct, protocol helpers
+├── packet/       # Shared packet header decoder
 ├── storage/      # Ring buffer + SQLite backends
 ├── tracing/      # Tracer interface
 └── web/          # HTTP server, handlers, templates, API
@@ -160,7 +161,7 @@ Prefixes: `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `ci:`, `chore:`.
 
 When opening an issue, please include:
 
-- **FlowLens version** (`./flowlens` prints the version on startup, or check the About page)
+- **FlowLens version** (`./flowlens -version`, or check the About page)
 - **Go version** (`go version`)
 - **OS and architecture**
 - **Steps to reproduce** the problem

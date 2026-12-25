@@ -64,10 +64,7 @@ func (TopTalkers) Analyze(store storage.Storage, cfg config.AnalysisConfig) []Ad
 		return entries[i].Bytes > entries[j].Bytes
 	})
 
-	n := cfg.TopTalkersCount
-	if n > len(entries) {
-		n = len(entries)
-	}
+	n := max(0, min(cfg.TopTalkersCount, len(entries)))
 
 	now := time.Now()
 	advisories := make([]Advisory, 0, n)
@@ -98,7 +95,7 @@ func (TopTalkers) Analyze(store storage.Storage, cfg config.AnalysisConfig) []Ad
 			Description: fmt.Sprintf(
 				"%s is responsible for %.1f%% of traffic (%s, %s packets) in the last %s.",
 				e.IP, pct, util.FormatBytes(e.Bytes), util.FormatCount(e.Packets),
-				formatWindowShort(queryWindow(cfg)),
+				model.FormatDurationShort(queryWindow(cfg)),
 			),
 			Action: actionForTalker(sev, e.IP),
 		})
@@ -138,8 +135,5 @@ func BuildTopTalkersReport(flows []model.Flow, n int) []talkerEntry {
 		return entries[i].Bytes > entries[j].Bytes
 	})
 
-	if n > len(entries) {
-		n = len(entries)
-	}
-	return entries[:n]
+	return entries[:max(0, min(n, len(entries)))]
 }

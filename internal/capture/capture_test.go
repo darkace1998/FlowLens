@@ -532,7 +532,7 @@ func TestCompileBPF_GreaterLess(t *testing.T) {
 		t.Fatalf("compileBPF less: %v", err)
 	}
 
-	big := buildTCPv4Packet(net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), 1, 2, 100) // 154 bytes
+	big := buildTCPv4Packet(net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), 1, 2, 100)  // 154 bytes
 	small := buildTCPv4Packet(net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), 1, 2, 10) // 64 bytes
 
 	if !greater(big) {
@@ -605,18 +605,18 @@ func TestCompileBPF_IPv6(t *testing.T) {
 func TestCompileBPF_Invalid(t *testing.T) {
 	exprs := []string{
 		"",
-		"tcp port",           // missing port value
-		"host",               // missing host value
-		"(tcp",               // unbalanced paren
-		"tcp)",               // unbalanced paren
-		"port abc",           // non-numeric port
-		"foo bar",            // unsupported token
-		"net 10.0.0.0/33",    // prefix too large for IPv4
-		"host 999.1.1.1",     // invalid IP
-		"tcp udp port 80",    // multiple protocol qualifiers
-		"greater",            // missing length value
-		"not",                // dangling not
-		"arp host 10.0.0.1",  // arp cannot combine with host
+		"tcp port",          // missing port value
+		"host",              // missing host value
+		"(tcp",              // unbalanced paren
+		"tcp)",              // unbalanced paren
+		"port abc",          // non-numeric port
+		"foo bar",           // unsupported token
+		"net 10.0.0.0/33",   // prefix too large for IPv4
+		"host 999.1.1.1",    // invalid IP
+		"tcp udp port 80",   // multiple protocol qualifiers
+		"greater",           // missing length value
+		"not",               // dangling not
+		"arp host 10.0.0.1", // arp cannot combine with host
 	}
 	for _, expr := range exprs {
 		if _, err := compileBPF(expr); err == nil {

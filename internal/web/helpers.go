@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"math"
+	"net"
 	"sort"
 	"time"
 
@@ -218,7 +219,7 @@ func timeAgo(t time.Time) string {
 }
 
 func formatTime(t time.Time) string {
-	return t.Format("2006-01-02 15:04:05")
+	return t.UTC().Format("2006-01-02 15:04:05")
 }
 
 func seq(start, end int) []int {
@@ -279,4 +280,17 @@ func sortByBytes[T any](slice []T, getBytes func(T) uint64) {
 	sort.Slice(slice, func(i, j int) bool {
 		return getBytes(slice[i]) > getBytes(slice[j])
 	})
+}
+
+// optionalIP formats an address, or returns fallback if it is not set.
+func optionalIP(ip net.IP, fallback string) string {
+	if len(ip) == 0 || ip.IsUnspecified() {
+		return fallback
+	}
+	return ip.String()
+}
+
+// isICMP reports whether proto carries ICMP types and codes.
+func isICMP(proto uint8) bool {
+	return proto == 1 || proto == 58
 }

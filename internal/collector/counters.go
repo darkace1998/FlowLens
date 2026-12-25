@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// maxCounterSamples bounds memory use: samples arrive over unauthenticated UDP.
+const maxCounterSamples = 100_000
+
 // CounterStore stores recent sFlow counter samples for display.
 type CounterStore struct {
 	mu       sync.RWMutex
@@ -48,7 +51,7 @@ func (cs *CounterStore) Len() int {
 	return len(cs.counters)
 }
 
-// prune removes entries older than maxAge. Samples are expected to arrive in
+// prune removes entries older than maxAge and enforces the size limit. Samples are expected to arrive in
 // roughly chronological order (timestamps set to time.Now() on receipt), but the
 // filter handles out-of-order arrivals safely.
 func (cs *CounterStore) prune() {
@@ -60,5 +63,10 @@ func (cs *CounterStore) prune() {
 			n++
 		}
 	}
+	if n > maxCounterSamples {
+		copy(cs.counters, cs.counters[n-maxCounterSamples:n]) // keep the newest
+		n = maxCounterSamples
+	}
+	clear(cs.counters[n:]) // release references held by dropped samples
 	cs.counters = cs.counters[:n]
 }

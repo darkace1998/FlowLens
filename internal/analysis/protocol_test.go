@@ -76,8 +76,8 @@ func TestProtocolDistribution_ICMPFlood(t *testing.T) {
 	if advisories[0].Severity != WARNING {
 		t.Errorf("ICMP > 10%% should be WARNING, got %s", advisories[0].Severity)
 	}
-	if advisories[0].Title != "Protocol: ICMP (20.0%)" {
-		t.Errorf("expected Title 'Protocol: ICMP (20.0%%)', got '%s'", advisories[0].Title)
+	if advisories[0].Title != "Unusual Protocol Share: ICMP" {
+		t.Errorf("expected Title 'Unusual Protocol Share: ICMP', got '%s'", advisories[0].Title)
 	}
 }
 
@@ -96,8 +96,8 @@ func TestProtocolDistribution_NonStandardProtocol(t *testing.T) {
 	if advisories[0].Severity != WARNING {
 		t.Errorf("GRE > 5%% should be WARNING, got %s", advisories[0].Severity)
 	}
-	if advisories[0].Title != "Protocol: GRE (10.0%)" {
-		t.Errorf("expected Title 'Protocol: GRE (10.0%%)', got '%s'", advisories[0].Title)
+	if advisories[0].Title != "Unusual Protocol Share: GRE" {
+		t.Errorf("expected Title 'Unusual Protocol Share: GRE', got '%s'", advisories[0].Title)
 	}
 }
 

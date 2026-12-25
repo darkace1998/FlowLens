@@ -103,7 +103,7 @@ func (BroadcastStormDetector) Analyze(store storage.Storage, cfg config.Analysis
 			Description: fmt.Sprintf(
 				"%s originated %s broadcast/multicast packets (%s) in the last %s. "+
 					"This strongly indicates a broadcast storm or misconfigured local device.",
-				r.srcIP, util.FormatCount(r.stats.packets), util.FormatBytes(r.stats.bytes), formatWindowShort(queryWindow(cfg)),
+				r.srcIP, util.FormatCount(r.stats.packets), util.FormatBytes(r.stats.bytes), model.FormatDurationShort(queryWindow(cfg)),
 			),
 			Action: broadcastStormAction(sev),
 		})

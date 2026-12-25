@@ -8,7 +8,7 @@ import (
 )
 
 // buildIPFIXTemplateSet builds an IPFIX Template Set (ID 2).
-func buildIPFIXTemplateSet(templateID uint16, fields []ipfixTemplateField) []byte {
+func buildIPFIXTemplateSet(templateID uint16, fields []templateField) []byte {
 	// Set header: 4 bytes
 	// Template record header: 4 bytes (templateID, fieldCount)
 	// Fields: 4 bytes each (+ 4 for enterprise)
@@ -84,21 +84,21 @@ func buildIPFIXPacket(obsDomainID uint32, exportTime uint32, sets ...[]byte) []b
 }
 
 // standardIPFIXFields returns a basic IPFIX template with common fields.
-func standardIPFIXFields() []ipfixTemplateField {
-	return []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldSourceTransPort, Length: 2},
-		{ID: ipfixFieldDestTransPort, Length: 2},
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldOctetDeltaCount, Length: 4},
-		{ID: ipfixFieldPacketDeltaCount, Length: 4},
-		{ID: ipfixFieldTCPControlBits, Length: 1},
-		{ID: ipfixFieldIPClassOfService, Length: 1},
-		{ID: ipfixFieldIngressInterface, Length: 2},
-		{ID: ipfixFieldEgressInterface, Length: 2},
-		{ID: ipfixFieldBgpSourceAS, Length: 4},
-		{ID: ipfixFieldBgpDestAS, Length: 4},
+func standardIPFIXFields() []templateField {
+	return []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieSourceTransportPort, Length: 2},
+		{ID: ieDestinationTransportPort, Length: 2},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieOctetDeltaCount, Length: 4},
+		{ID: iePacketDeltaCount, Length: 4},
+		{ID: ieTCPControlBits, Length: 1},
+		{ID: ieIPClassOfService, Length: 1},
+		{ID: ieIngressInterface, Length: 2},
+		{ID: ieEgressInterface, Length: 2},
+		{ID: ieBgpSourceAsNumber, Length: 4},
+		{ID: ieBgpDestinationAsNumber, Length: 4},
 	}
 }
 
@@ -141,7 +141,7 @@ func buildIPFIXRecordData(srcIP, dstIP net.IP, srcPort, dstPort uint16,
 }
 
 func TestDecodeIPFIX_TemplateAndData(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("172.16.0.1")
 
 	fields := standardIPFIXFields()
@@ -216,7 +216,7 @@ func TestDecodeIPFIX_TemplateAndData(t *testing.T) {
 }
 
 func TestDecodeIPFIX_MultipleRecords(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 
 	fields := standardIPFIXFields()
 	tmplSet := buildIPFIXTemplateSet(256, fields)
@@ -253,7 +253,7 @@ func TestDecodeIPFIX_MultipleRecords(t *testing.T) {
 }
 
 func TestDecodeIPFIX_TemplateOnly(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 
 	fields := standardIPFIXFields()
 	tmplSet := buildIPFIXTemplateSet(256, fields)
@@ -269,7 +269,7 @@ func TestDecodeIPFIX_TemplateOnly(t *testing.T) {
 		t.Fatalf("expected 0 flows for template-only packet, got %d", len(flows))
 	}
 
-	tmpl := cache.get(1, 256)
+	tmpl := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 256))
 	if tmpl == nil {
 		t.Fatal("template was not cached")
 	}
@@ -279,7 +279,7 @@ func TestDecodeIPFIX_TemplateOnly(t *testing.T) {
 }
 
 func TestDecodeIPFIX_DataWithoutTemplate(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 
 	recData := buildIPFIXRecordData(
 		net.ParseIP("10.0.1.1"), net.ParseIP("192.168.1.1"),
@@ -302,7 +302,7 @@ func TestDecodeIPFIX_DataWithoutTemplate(t *testing.T) {
 
 func TestDecodeIPFIX_TooShortForHeader(t *testing.T) {
 	data := make([]byte, 10)
-	_, err := DecodeIPFIX(data, net.ParseIP("10.0.0.1"), NewIPFIXTemplateCache())
+	_, err := DecodeIPFIX(data, net.ParseIP("10.0.0.1"), NewTemplateCache())
 	if err == nil {
 		t.Fatal("expected error for short packet, got nil")
 	}
@@ -311,14 +311,14 @@ func TestDecodeIPFIX_TooShortForHeader(t *testing.T) {
 func TestDecodeIPFIX_WrongVersion(t *testing.T) {
 	pkt := buildIPFIXPacket(1, 1700000000)
 	binary.BigEndian.PutUint16(pkt[0:2], 9)
-	_, err := DecodeIPFIX(pkt, net.ParseIP("10.0.0.1"), NewIPFIXTemplateCache())
+	_, err := DecodeIPFIX(pkt, net.ParseIP("10.0.0.1"), NewTemplateCache())
 	if err == nil {
 		t.Fatal("expected error for wrong version, got nil")
 	}
 }
 
 func TestDecodeIPFIX_TemplateCachePersists(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	fields := standardIPFIXFields()
@@ -355,13 +355,13 @@ func TestDecodeIPFIX_TemplateCachePersists(t *testing.T) {
 }
 
 func TestDecodeIPFIX_EnterpriseField(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 
 	// Template with one standard field and one enterprise field
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldProtocolID, Length: 1},
+	fields := []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieProtocolIdentifier, Length: 1},
 		{ID: 100, Length: 4, IsEnterprise: true, EnterpriseNum: 12345}, // custom enterprise field
 	}
 	tmplSet := buildIPFIXTemplateSet(256, fields)
@@ -396,15 +396,15 @@ func TestDecodeIPFIX_EnterpriseField(t *testing.T) {
 
 func TestDecodeIPFIX_L2Fields(t *testing.T) {
 	// Template with L2 fields: srcIP(4), dstIP(4), proto(1), srcMAC(6), dstMAC(6), vlanId(2)
-	tmplFields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldOctetDeltaCount, Length: 4},
-		{ID: ipfixFieldPacketDeltaCount, Length: 4},
-		{ID: ipfixFieldSourceMacAddress, Length: 6},
-		{ID: ipfixFieldDestMacAddress, Length: 6},
-		{ID: ipfixFieldVlanId, Length: 2},
+	tmplFields := []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieOctetDeltaCount, Length: 4},
+		{ID: iePacketDeltaCount, Length: 4},
+		{ID: ieSourceMacAddress, Length: 6},
+		{ID: ieDestinationMacAddress, Length: 6},
+		{ID: ieVlanID, Length: 2},
 	}
 	tmplSet := buildIPFIXTemplateSet(256, tmplFields)
 
@@ -426,7 +426,7 @@ func TestDecodeIPFIX_L2Fields(t *testing.T) {
 	dataSet := buildIPFIXDataSet(256, dataFields)
 
 	msg := buildIPFIXPacket(1, uint32(time.Now().Unix()), tmplSet, dataSet)
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	flows, err := DecodeIPFIX(msg, net.ParseIP("10.0.0.1"), cache)
 	if err != nil {
 		t.Fatalf("DecodeIPFIX error: %v", err)
@@ -452,19 +452,19 @@ func TestDecodeIPFIX_L2Fields(t *testing.T) {
 }
 
 func TestDecodeIPFIX_NATEventTemplateSkipped(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	// NAT event template mirroring Sophos template ID 260 (RFC 8158): contains
 	// natEvent IE 230, no byte/packet counters. Records must be skipped so
 	// they don't pollute flow stats with zero-counter entries.
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldSourceTransPort, Length: 2},
-		{ID: ipfixFieldDestTransPort, Length: 2},
-		{ID: ipfixFieldNatEvent, Length: 1},
+	fields := []templateField{
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieSourceTransportPort, Length: 2},
+		{ID: ieDestinationTransportPort, Length: 2},
+		{ID: ieNatEvent, Length: 1},
 	}
 	tmplSet := buildIPFIXTemplateSet(260, fields)
 
@@ -488,19 +488,19 @@ func TestDecodeIPFIX_NATEventTemplateSkipped(t *testing.T) {
 }
 
 func TestDecodeIPFIX_BiflowAndTotalCounters(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	// Template using biflow counters (RFC 5103): initiator + responder octets/pkts
 	// should be summed into Flow.Bytes / Flow.Packets.
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldInitiatorOctets, Length: 8},
-		{ID: ipfixFieldResponderOctets, Length: 8},
-		{ID: ipfixFieldInitiatorPackets, Length: 4},
-		{ID: ipfixFieldResponderPackets, Length: 4},
+	fields := []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieInitiatorOctets, Length: 8},
+		{ID: ieResponderOctets, Length: 8},
+		{ID: ieInitiatorPackets, Length: 4},
+		{ID: ieResponderPackets, Length: 4},
 	}
 	tmplSet := buildIPFIXTemplateSet(300, fields)
 
@@ -531,21 +531,21 @@ func TestDecodeIPFIX_BiflowAndTotalCounters(t *testing.T) {
 }
 
 func TestDecodeIPFIX_DeltaCountersPreferredOverBiflow(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
 	// Some exporters include both delta counters and biflow counters in one
 	// template. FlowLens must not double-count by adding both representations.
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldOctetDeltaCount, Length: 4},
-		{ID: ipfixFieldPacketDeltaCount, Length: 4},
-		{ID: ipfixFieldInitiatorOctets, Length: 8},
-		{ID: ipfixFieldResponderOctets, Length: 8},
-		{ID: ipfixFieldInitiatorPackets, Length: 4},
-		{ID: ipfixFieldResponderPackets, Length: 4},
+	fields := []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieOctetDeltaCount, Length: 4},
+		{ID: iePacketDeltaCount, Length: 4},
+		{ID: ieInitiatorOctets, Length: 8},
+		{ID: ieResponderOctets, Length: 8},
+		{ID: ieInitiatorPackets, Length: 4},
+		{ID: ieResponderPackets, Length: 4},
 	}
 	tmplSet := buildIPFIXTemplateSet(302, fields)
 
@@ -578,17 +578,17 @@ func TestDecodeIPFIX_DeltaCountersPreferredOverBiflow(t *testing.T) {
 }
 
 func TestDecodeIPFIX_FlowSecondsFieldsDurationAndTimestamp(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporterIP := net.ParseIP("10.0.0.1")
 
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceIPv4Addr, Length: 4},
-		{ID: ipfixFieldDestIPv4Addr, Length: 4},
-		{ID: ipfixFieldProtocolID, Length: 1},
-		{ID: ipfixFieldOctetDeltaCount, Length: 4},
-		{ID: ipfixFieldPacketDeltaCount, Length: 4},
-		{ID: ipfixFieldFlowStartSec, Length: 4},
-		{ID: ipfixFieldFlowEndSec, Length: 4},
+	fields := []templateField{
+		{ID: ieSourceIPv4Address, Length: 4},
+		{ID: ieDestinationIPv4Address, Length: 4},
+		{ID: ieProtocolIdentifier, Length: 1},
+		{ID: ieOctetDeltaCount, Length: 4},
+		{ID: iePacketDeltaCount, Length: 4},
+		{ID: ieFlowStartSeconds, Length: 4},
+		{ID: ieFlowEndSeconds, Length: 4},
 	}
 	tmplSet := buildIPFIXTemplateSet(301, fields)
 

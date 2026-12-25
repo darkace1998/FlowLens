@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/darkace1998/FlowLens/internal/config"
+	"github.com/darkace1998/FlowLens/internal/model"
+	"github.com/darkace1998/FlowLens/internal/packet"
 )
 
 // buildSFlowSampleHeaderOnly builds a sample envelope (type+len) whose body is
@@ -63,11 +65,11 @@ func buildEtherVLANStackIPv4UDP(srcIP, dstIP net.IP, outerVID, innerVID uint16, 
 	base := buildEtherIPv4UDP(srcIP, dstIP, srcPort, dstPort) // eth + ip + udp
 
 	pkt := make([]byte, 0, len(base)+8)
-	pkt = append(pkt, base[:12]...)                          // dst+src MAC
+	pkt = append(pkt, base[:12]...)                                  // dst+src MAC
 	pkt = append(pkt, 0x88, 0xA8, byte(outerVID>>8), byte(outerVID)) // 802.1ad outer tag
 	pkt = append(pkt, 0x81, 0x00, byte(innerVID>>8), byte(innerVID)) // 802.1Q inner tag
-	pkt = append(pkt, 0x08, 0x00)                             // inner EtherType: IPv4
-	pkt = append(pkt, base[14:]...)                           // IPv4+UDP payload
+	pkt = append(pkt, 0x08, 0x00)                                    // inner EtherType: IPv4
+	pkt = append(pkt, base[14:]...)                                  // IPv4+UDP payload
 	return pkt
 }
 
@@ -93,8 +95,8 @@ func TestDecodeSFlow_StackedVLANTags(t *testing.T) {
 	if f.VLAN != 200 {
 		t.Errorf("expected inner VLAN 200, got %d", f.VLAN)
 	}
-	if f.EtherType != etherTypeIPv4 {
-		t.Errorf("expected EtherType 0x%04x, got 0x%04x", etherTypeIPv4, f.EtherType)
+	if f.EtherType != model.EtherTypeIPv4 {
+		t.Errorf("expected EtherType 0x%04x, got 0x%04x", model.EtherTypeIPv4, f.EtherType)
 	}
 	if f.SrcPort != 5353 || f.DstPort != 53 {
 		t.Errorf("expected ports 5353->53, got %d->%d", f.SrcPort, f.DstPort)
@@ -121,7 +123,7 @@ func buildEtherIPv6ExtChain(srcIP, dstIP net.IP, hopLimit uint8, exts []ipv6Ext,
 		payload = append(append([]byte{}, exts[i].hdr...), payload...)
 	}
 
-	ip6 := make([]byte, ipv6HeaderSize)
+	ip6 := make([]byte, model.IPv6HeaderSize)
 	ip6[0] = 0x60
 	binary.BigEndian.PutUint16(ip6[4:6], uint16(len(payload)))
 	if len(exts) > 0 {
@@ -133,8 +135,8 @@ func buildEtherIPv6ExtChain(srcIP, dstIP net.IP, hopLimit uint8, exts []ipv6Ext,
 	copy(ip6[8:24], srcIP.To16())
 	copy(ip6[24:40], dstIP.To16())
 
-	eth := make([]byte, ethHeaderSize, ethHeaderSize+len(ip6)+len(payload))
-	binary.BigEndian.PutUint16(eth[12:14], etherTypeIPv6)
+	eth := make([]byte, packet.EthernetHeaderSize, packet.EthernetHeaderSize+len(ip6)+len(payload))
+	binary.BigEndian.PutUint16(eth[12:14], model.EtherTypeIPv6)
 
 	return append(append(eth, ip6...), payload...)
 }
@@ -148,17 +150,17 @@ func TestDecodeSFlow_IPv6ExtensionHeadersAndTTL(t *testing.T) {
 
 	// Hop-by-hop (type 0): next=dest-opts, hdrExtLen=0 → 8 bytes.
 	bhh := make([]byte, 8)
-	bhh[0] = protoIPv6DestOpts
+	bhh[0] = 60
 	bhh[1] = 0
 
 	// Dest-opts (type 60): next=UDP, hdrExtLen=1 → 16 bytes.
 	dopts := make([]byte, 16)
-	dopts[0] = protoUDP
+	dopts[0] = model.ProtoUDP
 	dopts[1] = 1
 
 	frame := buildEtherIPv6ExtChain(srcIP, dstIP, 42,
-		[]ipv6Ext{{proto: protoIPv6HopByHop, hdr: bhh}, {proto: protoIPv6DestOpts, hdr: dopts}},
-		protoUDP, 5353, 53)
+		[]ipv6Ext{{proto: 0, hdr: bhh}, {proto: 60, hdr: dopts}},
+		model.ProtoUDP, 5353, 53)
 	sample := buildSFlowFlowSample(1, 1, 2, frame)
 	pkt := buildSFlowDatagram(agent, sample)
 
@@ -170,7 +172,7 @@ func TestDecodeSFlow_IPv6ExtensionHeadersAndTTL(t *testing.T) {
 		t.Fatalf("expected 1 flow, got %d", len(flows))
 	}
 	f := flows[0]
-	if f.Protocol != protoUDP {
+	if f.Protocol != model.ProtoUDP {
 		t.Errorf("expected protocol UDP(17) after ext headers, got %d", f.Protocol)
 	}
 	if f.SrcPort != 5353 || f.DstPort != 53 {
@@ -184,21 +186,21 @@ func TestDecodeSFlow_IPv6ExtensionHeadersAndTTL(t *testing.T) {
 	}
 }
 
-// Regression: v9 field 58 is the VLAN field, field 213 is isMulticast.
+// Regression: v9 field 58 is the VLAN field, 206 is isMulticast (IANA).
 func TestDecodeNetFlowV9_VLANAndMulticastMapping(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 	exporter := net.ParseIP("10.0.0.1")
 
-	fields := []nfv9TemplateField{
-		{Type: nfv9FieldInVLAN, Length: 2},      // 58 — VLAN
-		{Type: nfv9FieldIsMulticast, Length: 1}, // 213 — isMulticast
-		{Type: nfv9FieldIPv4SrcAddr, Length: 4},
+	fields := []templateField{
+		{ID: ieVlanID, Length: 2},      // 58 — VLAN
+		{ID: ieIsMulticast, Length: 1}, // 206 — isMulticast
+		{ID: ieSourceIPv4Address, Length: 4},
 	}
 	tmplSet := buildNFV9TemplateFlowSet(256, fields)
 
 	record := make([]byte, 7)
 	binary.BigEndian.PutUint16(record[0:2], 512) // VLAN 512
-	record[2] = 1                                 // isMulticast = true
+	record[2] = 1                                // isMulticast = true
 	copy(record[3:7], net.ParseIP("10.1.1.1").To4())
 
 	pkt := buildNFV9Packet(1, 1000, 1700000000, tmplSet, buildNFV9DataFlowSet(256, record))
@@ -213,7 +215,7 @@ func TestDecodeNetFlowV9_VLANAndMulticastMapping(t *testing.T) {
 		t.Errorf("expected VLAN 512 from field 58, got %d", flows[0].VLAN)
 	}
 	if !flows[0].IsMulticast {
-		t.Error("expected IsMulticast=true from field 213")
+		t.Error("expected IsMulticast=true from field 206")
 	}
 
 	// Field 58 = 0 must NOT set IsMulticast anymore.
@@ -239,17 +241,17 @@ func TestDecodeNetFlowV9_VLANAndMulticastMapping(t *testing.T) {
 
 // Regression: template IDs < 256 are reserved and must not be cached.
 func TestParseNFV9Templates_SkipsReservedIDs(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 
 	reserved := buildNFV9TemplateFlowSet(100, standardNFV9Fields()) // templateID 100 < 256
-	parseNFV9Templates(reserved[4:], 1, cache)
-	if got := cache.get(1, 100); got != nil {
+	parseNFV9Templates(reserved[4:], net.IPv4(10, 0, 0, 1), 1, cache)
+	if got := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 100)); got != nil {
 		t.Error("templateID 100 (<256) must not be cached")
 	}
 
 	valid := buildNFV9TemplateFlowSet(256, standardNFV9Fields())
-	parseNFV9Templates(valid[4:], 1, cache)
-	if got := cache.get(1, 256); got == nil {
+	parseNFV9Templates(valid[4:], net.IPv4(10, 0, 0, 1), 1, cache)
+	if got := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 256)); got == nil {
 		t.Error("templateID 256 should be cached")
 	}
 }
@@ -258,13 +260,13 @@ func TestParseNFV9Templates_SkipsReservedIDs(t *testing.T) {
 // decoded with 1- or 3-byte length prefixes, and truncated trailing records
 // must be dropped without looping forever.
 func TestDecodeNetFlowV9_VariableLengthFields(t *testing.T) {
-	cache := NewNFV9TemplateCache()
+	cache := NewTemplateCache()
 	exporter := net.ParseIP("10.0.0.1")
 
-	fields := []nfv9TemplateField{
-		{Type: nfv9FieldL4SrcPort, Length: 2},
-		{Type: nfv9FieldIPv4SrcAddr, Length: 65535}, // variable-length
-		{Type: nfv9FieldL4DstPort, Length: 2},
+	fields := []templateField{
+		{ID: ieSourceTransportPort, Length: 2},
+		{ID: ieSourceIPv4Address, Length: 65535}, // variable-length
+		{ID: ieDestinationTransportPort, Length: 2},
 	}
 	tmplSet := buildNFV9TemplateFlowSet(256, fields)
 
@@ -313,17 +315,17 @@ func TestDecodeNetFlowV9_VariableLengthFields(t *testing.T) {
 
 // Regression: IPFIX template IDs < 256 are reserved and must not be cached.
 func TestParseIPFIXTemplates_SkipsReservedIDs(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 
 	reserved := buildIPFIXTemplateSet(3, standardIPFIXFields()) // templateID 3 < 256
-	parseIPFIXTemplates(reserved[4:], 1, cache)
-	if got := cache.get(1, 3); got != nil {
+	parseIPFIXTemplates(reserved[4:], net.IPv4(10, 0, 0, 1), 1, cache)
+	if got := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 3)); got != nil {
 		t.Error("templateID 3 (<256) must not be cached")
 	}
 
 	valid := buildIPFIXTemplateSet(256, standardIPFIXFields())
-	parseIPFIXTemplates(valid[4:], 1, cache)
-	if got := cache.get(1, 256); got == nil {
+	parseIPFIXTemplates(valid[4:], net.IPv4(10, 0, 0, 1), 1, cache)
+	if got := cache.get(newTemplateKey(net.IPv4(10, 0, 0, 1), 1, 256)); got == nil {
 		t.Error("templateID 256 should be cached")
 	}
 }
@@ -332,14 +334,14 @@ func TestParseIPFIXTemplates_SkipsReservedIDs(t *testing.T) {
 // enterprise fields, must be decoded field-by-field with 1- or 3-byte
 // length prefixes.
 func TestDecodeIPFIX_VariableLengthFields(t *testing.T) {
-	cache := NewIPFIXTemplateCache()
+	cache := NewTemplateCache()
 	exporter := net.ParseIP("10.0.0.1")
 
-	fields := []ipfixTemplateField{
-		{ID: ipfixFieldSourceTransPort, Length: 2},
-		{ID: ipfixFieldSourceIPv4Addr, Length: 65535}, // variable-length
+	fields := []templateField{
+		{ID: ieSourceTransportPort, Length: 2},
+		{ID: ieSourceIPv4Address, Length: 65535},                          // variable-length
 		{ID: 999, Length: 65535, IsEnterprise: true, EnterpriseNum: 1234}, // variable-length enterprise
-		{ID: ipfixFieldDestTransPort, Length: 2},
+		{ID: ieDestinationTransportPort, Length: 2},
 	}
 	tmplSet := buildIPFIXTemplateSet(256, fields)
 

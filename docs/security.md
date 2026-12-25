@@ -10,7 +10,7 @@ web:
   password: "change-me"
 ```
 
-If both values are empty, auth is disabled.
+If both values are empty, auth is disabled. If only one is set, FlowLens refuses to start.
 
 *Note: The `/healthz` and `/ping` endpoints always bypass authentication and do not require credentials, even when Basic Auth is enabled.*
 
@@ -40,6 +40,16 @@ Responses include CSP headers restricting resource origins:
 default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline';
 img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'
 ```
+
+The Map page additionally allows images from `https://tile.openstreetmap.org`. All scripts, including Leaflet and Chart.js, are served by FlowLens itself.
+
+## Packet Capture
+
+Captures can only be started on interfaces listed in `capture.interfaces`. While the list is empty, the web interface cannot start any. PCAP files contain raw traffic, so enable authentication when you use this feature.
+
+## Webhooks
+
+Webhook URLs often contain a token, so FlowLens logs only the host name of `analysis.webhook_url`.
 
 ## Network Hardening
 

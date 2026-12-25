@@ -1,7 +1,7 @@
 {{define "title"}}Geo Map{{end}}
 {{define "head"}}
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="/static/leaflet.css" />
+<script src="/static/leaflet.js"></script>
 <style>
   #map { height: 500px; width: 100%; border-radius: 8px; margin-top: 1em; }
 </style>
@@ -27,6 +27,7 @@
 
 <div class="panel">
   <h2>Mapped Hosts</h2>
+  <div class="table-responsive">
   <table class="flows-table sortable">
     <thead>
       <tr>
@@ -40,48 +41,42 @@
     <tbody>
       {{range .Markers}}
       <tr>
-        <td><a href="/flows?src_ip={{.IP}}">{{.IP}}</a></td>
+        <td><a href="/flows?src_ip={{urlquery .IP}}">{{.IP}}</a></td>
         <td>{{.Country}}</td>
-        <td>{{.City}}</td>
+        <td>{{if .City}}{{.City}}{{else}}—{{end}}</td>
         <td>{{formatBytes .Bytes}}</td>
         <td>{{printf "%.3f" .Lat}}, {{printf "%.3f" .Lon}}</td>
       </tr>
       {{end}}
     </tbody>
   </table>
+  </div>
 </div>
 
+<p class="flow-summary">The map background is loaded from OpenStreetMap by your browser and needs an internet connection. The markers and the table work without it.</p>
+
 <script>
-// Initialize map
-var map = L.map('map').setView([20, 0], 2);
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; OpenStreetMap contributors',
+(function() {
+  var map = L.map('map').setView([20, 0], 2);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     maxZoom: 18
-}).addTo(map);
+  }).addTo(map);
 
-// Use JSON data to avoid escaping issues
-var markers = {{.MarkersJSON}};
-
-// Error handling for failed CDN load
-window.addEventListener('error', function(e) {
-    if (e.target.tagName === 'SCRIPT' && e.target.src.includes('leaflet')) {
-        document.getElementById('map').innerHTML = '<p style="padding:1em;text-align:center;color:red;">Error: Failed to load map library (Leaflet). The map requires an internet connection to load the Leaflet library from unpkg.com.</p>';
-    }
-}, true);
-
-// Render markers
-if (markers && markers.length > 0) {
-    markers.forEach(function(m) {
-        L.circleMarker([m.lat, m.lon], {
-            radius: 8,
-            fillColor: '#2563eb',
-            color: '#1e40af',
-            weight: 2,
-            opacity: 1,
-            fillOpacity: 0.7
-        }).addTo(map).bindPopup(m.label);
-    });
-}
+  {{.Markers}}.forEach(function(m) {
+    // Popups render HTML, so pass the label as a text node.
+    var label = document.createElement('span');
+    label.textContent = m.label;
+    L.circleMarker([m.lat, m.lon], {
+      radius: 8,
+      fillColor: '#2563eb',
+      color: '#1e40af',
+      weight: 2,
+      opacity: 1,
+      fillOpacity: 0.7
+    }).addTo(map).bindPopup(label);
+  });
+})();
 </script>
 {{else}}
 <p class="empty">No geolocated hosts found. To enable geolocation, add <code>geoip_path: /path/to/IP2LOCATION-LITE-DB5.CSV</code> to the <code>storage</code> section of your config file, or wait for traffic from known IP ranges (major cloud/CDN providers are detected automatically).</p>

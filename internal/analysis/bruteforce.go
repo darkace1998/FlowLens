@@ -53,18 +53,6 @@ func (BruteForceDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 	// Track the unique source ports to count connection attempts.
 	attempts := make(map[targetKey]map[uint16]struct{})
 
-	to16 := func(ip []byte) [16]byte {
-		var k [16]byte
-		if len(ip) == 16 {
-			copy(k[:], ip)
-		} else if len(ip) == 4 {
-			k[10] = 0xff
-			k[11] = 0xff
-			copy(k[12:], ip)
-		}
-		return k
-	}
-
 	for _, f := range flows {
 		// Only consider TCP flows for login brute-force attempts.
 		if f.Protocol != 6 {
@@ -77,7 +65,7 @@ func (BruteForceDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 		}
 
 		tk := targetKey{
-			srcIP:   to16(f.SrcAddr),
+			srcIP:   ipKey(f.SrcAddr),
 			dstIP:   model.SafeIPString(f.DstAddr),
 			dstPort: f.DstPort,
 		}
@@ -129,7 +117,7 @@ func (BruteForceDetector) Analyze(store storage.Storage, cfg config.AnalysisConf
 			Description: fmt.Sprintf(
 				"%s made %d distinct connection attempts to %s on port %d (%s) in the last %s. "+
 					"This indicates a potential brute-force login attack.",
-				srcStr, r.attemptCount, r.tk.dstIP, r.tk.dstPort, service, formatWindowShort(queryWindow(cfg)),
+				srcStr, r.attemptCount, r.tk.dstIP, r.tk.dstPort, service, model.FormatDurationShort(queryWindow(cfg)),
 			),
 			Action: fmt.Sprintf(
 				"Investigate %s for unauthorized access attempts. Consider blocking the source IP or employing rate limiting/fail2ban.",

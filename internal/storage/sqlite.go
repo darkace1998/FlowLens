@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,11 +16,6 @@ import (
 
 	_ "modernc.org/sqlite"
 )
-
-// isColumnExistsError returns true if the error indicates a duplicate column.
-func isColumnExistsError(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "duplicate column")
-}
 
 // SQLiteStore persists flow records in a SQLite database with WAL mode.
 //
@@ -34,197 +30,113 @@ type SQLiteStore struct {
 	retention     time.Duration
 	pruneInterval time.Duration
 	stopPrune     chan struct{}
+	closeOnce     sync.Once
+	closeErr      error
 	pruneWg       sync.WaitGroup
 }
 
-const schemaSQL = `CREATE TABLE IF NOT EXISTS flows (
-		id          INTEGER PRIMARY KEY AUTOINCREMENT,
-		timestamp   DATETIME NOT NULL,
-		src_addr    TEXT NOT NULL,
-		dst_addr    TEXT NOT NULL,
-		src_port    INTEGER NOT NULL,
-		dst_port    INTEGER NOT NULL,
-		protocol    INTEGER NOT NULL,
-		bytes       INTEGER NOT NULL,
-		packets     INTEGER NOT NULL,
-		tcp_flags   INTEGER NOT NULL,
-		tos         INTEGER NOT NULL,
-		input_iface  INTEGER NOT NULL,
-		output_iface INTEGER NOT NULL,
-		src_as      INTEGER NOT NULL,
-		dst_as      INTEGER NOT NULL,
-		duration_ns INTEGER NOT NULL,
-		exporter_ip TEXT NOT NULL,
-		app_proto   TEXT NOT NULL DEFAULT '',
-		app_category TEXT NOT NULL DEFAULT '',
-		rtt_us      INTEGER NOT NULL DEFAULT 0,
-		throughput_bps REAL NOT NULL DEFAULT 0,
-		retransmissions INTEGER NOT NULL DEFAULT 0,
-		out_of_order    INTEGER NOT NULL DEFAULT 0,
-		packet_loss     INTEGER NOT NULL DEFAULT 0,
-		jitter_us       INTEGER NOT NULL DEFAULT 0,
-		mos             REAL NOT NULL DEFAULT 0,
-		src_mac         TEXT NOT NULL DEFAULT '',
-		dst_mac         TEXT NOT NULL DEFAULT '',
-		vlan_id         INTEGER NOT NULL DEFAULT 0,
-		ether_type      INTEGER NOT NULL DEFAULT 0,
-		nat_src_addr TEXT NOT NULL DEFAULT '',
-		nat_dst_addr TEXT NOT NULL DEFAULT '',
-		nat_src_port INTEGER NOT NULL DEFAULT 0,
-		nat_dst_port INTEGER NOT NULL DEFAULT 0,
-		nat_events   INTEGER NOT NULL DEFAULT 0,
-		ipv6_flow_label INTEGER NOT NULL DEFAULT 0,
-		src_mask INTEGER NOT NULL DEFAULT 0,
-		dst_mask INTEGER NOT NULL DEFAULT 0,
-		is_multicast INTEGER NOT NULL DEFAULT 0,
-		icmp_type INTEGER NOT NULL DEFAULT 0,
-		icmp_code INTEGER NOT NULL DEFAULT 0,
-		ip_total_length INTEGER NOT NULL DEFAULT 0,
-		ip_header_length INTEGER NOT NULL DEFAULT 0,
-		ttl INTEGER NOT NULL DEFAULT 0,
-		udp_length INTEGER NOT NULL DEFAULT 0,
-		igmp_type INTEGER NOT NULL DEFAULT 0,
-		gateway TEXT NOT NULL DEFAULT '',
-		sys_init_time DATETIME NOT NULL DEFAULT '1970-01-01T00:00:00Z',
-		tcp_ack_num INTEGER NOT NULL DEFAULT 0,
-		tcp_window_size INTEGER NOT NULL DEFAULT 0
-	)`
+// defaultPruneInterval is used when no valid interval is configured.
+const defaultPruneInterval = 15 * time.Minute
 
+// column is one column of the flows table.
+type column struct {
+	name, ddl string
+}
+
+// flowColumns defines the flows table. The order matches insertArgs and
+// scanFlow. Columns added after the first release must have a DEFAULT so they
+// can be added to existing databases.
+var flowColumns = []column{
+	{"timestamp", "DATETIME NOT NULL"},
+	{"src_addr", "TEXT NOT NULL"},
+	{"dst_addr", "TEXT NOT NULL"},
+	{"src_port", "INTEGER NOT NULL"},
+	{"dst_port", "INTEGER NOT NULL"},
+	{"protocol", "INTEGER NOT NULL"},
+	{"bytes", "INTEGER NOT NULL"},
+	{"packets", "INTEGER NOT NULL"},
+	{"tcp_flags", "INTEGER NOT NULL"},
+	{"tos", "INTEGER NOT NULL"},
+	{"input_iface", "INTEGER NOT NULL"},
+	{"output_iface", "INTEGER NOT NULL"},
+	{"src_as", "INTEGER NOT NULL"},
+	{"dst_as", "INTEGER NOT NULL"},
+	{"duration_ns", "INTEGER NOT NULL"},
+	{"exporter_ip", "TEXT NOT NULL"},
+	{"app_proto", "TEXT NOT NULL DEFAULT ''"},
+	{"app_category", "TEXT NOT NULL DEFAULT ''"},
+	{"rtt_us", "INTEGER NOT NULL DEFAULT 0"},
+	{"throughput_bps", "REAL NOT NULL DEFAULT 0"},
+	{"retransmissions", "INTEGER NOT NULL DEFAULT 0"},
+	{"out_of_order", "INTEGER NOT NULL DEFAULT 0"},
+	{"packet_loss", "INTEGER NOT NULL DEFAULT 0"},
+	{"jitter_us", "INTEGER NOT NULL DEFAULT 0"},
+	{"mos", "REAL NOT NULL DEFAULT 0"},
+	{"src_mac", "TEXT NOT NULL DEFAULT ''"},
+	{"dst_mac", "TEXT NOT NULL DEFAULT ''"},
+	{"vlan_id", "INTEGER NOT NULL DEFAULT 0"},
+	{"ether_type", "INTEGER NOT NULL DEFAULT 0"},
+	{"nat_src_addr", "TEXT NOT NULL DEFAULT ''"},
+	{"nat_dst_addr", "TEXT NOT NULL DEFAULT ''"},
+	{"nat_src_port", "INTEGER NOT NULL DEFAULT 0"},
+	{"nat_dst_port", "INTEGER NOT NULL DEFAULT 0"},
+	{"nat_events", "INTEGER NOT NULL DEFAULT 0"},
+	{"ipv6_flow_label", "INTEGER NOT NULL DEFAULT 0"},
+	{"src_mask", "INTEGER NOT NULL DEFAULT 0"},
+	{"dst_mask", "INTEGER NOT NULL DEFAULT 0"},
+	{"is_multicast", "INTEGER NOT NULL DEFAULT 0"},
+	{"icmp_type", "INTEGER NOT NULL DEFAULT 0"},
+	{"icmp_code", "INTEGER NOT NULL DEFAULT 0"},
+	{"ip_total_length", "INTEGER NOT NULL DEFAULT 0"},
+	{"ip_header_length", "INTEGER NOT NULL DEFAULT 0"},
+	{"ttl", "INTEGER NOT NULL DEFAULT 0"},
+	{"udp_length", "INTEGER NOT NULL DEFAULT 0"},
+	{"igmp_type", "INTEGER NOT NULL DEFAULT 0"},
+	{"gateway", "TEXT NOT NULL DEFAULT ''"},
+	{"sys_init_time", "DATETIME NOT NULL DEFAULT '1970-01-01T00:00:00Z'"},
+	{"tcp_ack_num", "INTEGER NOT NULL DEFAULT 0"},
+	{"tcp_window_size", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// columnNames returns the comma-separated column list for SELECT and INSERT.
+func columnNames() string {
+	names := make([]string, len(flowColumns))
+	for i, c := range flowColumns {
+		names[i] = c.name
+	}
+	return strings.Join(names, ", ")
+}
+
+var (
+	insertSQL = "INSERT INTO flows (" + columnNames() + ") VALUES (?" +
+		strings.Repeat(", ?", len(flowColumns)-1) + ")"
+	selectSQL = "SELECT " + columnNames() + " FROM flows"
+)
+
+// setupSQLiteSchema creates the flows table, or adds the columns an older
+// database is missing.
 func setupSQLiteSchema(db *sql.DB) error {
-	// Create the flows table if it doesn't exist.
-	if _, err := db.Exec(schemaSQL); err != nil {
+	defs := make([]string, len(flowColumns))
+	for i, c := range flowColumns {
+		defs[i] = c.name + " " + c.ddl
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS flows (id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+		strings.Join(defs, ", ") + ")"); err != nil {
 		return fmt.Errorf("creating flows table: %w", err)
 	}
 
-	// Migrate existing databases: add app_proto and app_category columns if missing.
-	// Errors are expected if columns already exist; only log unexpected failures.
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN app_proto TEXT NOT NULL DEFAULT ''"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration app_proto: %v", err)
-		}
+	existing, err := tableColumns(db)
+	if err != nil {
+		return err
 	}
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN app_category TEXT NOT NULL DEFAULT ''"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration app_category: %v", err)
+	for _, c := range flowColumns {
+		if existing[c.name] {
+			continue
 		}
-	}
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN rtt_us INTEGER NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration rtt_us: %v", err)
+		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + c.name + " " + c.ddl); err != nil {
+			return fmt.Errorf("adding column %s: %w", c.name, err)
 		}
-	}
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN throughput_bps REAL NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration throughput_bps: %v", err)
-		}
-	}
-	for _, col := range []string{"retransmissions", "out_of_order", "packet_loss"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN jitter_us INTEGER NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration jitter_us: %v", err)
-		}
-	}
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN mos REAL NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration mos: %v", err)
-		}
-	}
-	for _, col := range []string{"src_mac", "dst_mac"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " TEXT NOT NULL DEFAULT ''"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	for _, col := range []string{"vlan_id", "ether_type"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	// NAT fields migration
-	for _, col := range []string{"nat_src_addr", "nat_dst_addr"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " TEXT NOT NULL DEFAULT ''"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	for _, col := range []string{"nat_src_port", "nat_dst_port", "nat_events"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	// IPv6 fields migration
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN ipv6_flow_label INTEGER NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration ipv6_flow_label: %v", err)
-		}
-	}
-	// Network addressing fields migration
-	for _, col := range []string{"src_mask", "dst_mask", "is_multicast"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	// ICMP fields migration
-	for _, col := range []string{"icmp_type", "icmp_code"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	// IP header fields migration
-	for _, col := range []string{"ip_total_length", "ip_header_length", "ttl"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
-	}
-	// UDP fields migration
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN udp_length INTEGER NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration udp_length: %v", err)
-		}
-	}
-	// IGMP fields migration
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN igmp_type INTEGER NOT NULL DEFAULT 0"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration igmp_type: %v", err)
-		}
-	}
-	// Routing fields migration
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN gateway TEXT NOT NULL DEFAULT ''"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration gateway: %v", err)
-		}
-	}
-	// Timing fields migration
-	if _, err := db.Exec("ALTER TABLE flows ADD COLUMN sys_init_time DATETIME NOT NULL DEFAULT '1970-01-01T00:00:00Z'"); err != nil {
-		if !isColumnExistsError(err) {
-			logging.Default().Warn("Migration sys_init_time: %v", err)
-		}
-	}
-	// TCP details migration
-	for _, col := range []string{"tcp_ack_num", "tcp_window_size"} {
-		if _, err := db.Exec("ALTER TABLE flows ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0"); err != nil {
-			if !isColumnExistsError(err) {
-				logging.Default().Warn("Migration %s: %v", col, err)
-			}
-		}
+		logging.Default().Info("SQLite: added column %s", c.name)
 	}
 
 	// Create index on timestamp for efficient time-range queries and pruning.
@@ -234,13 +146,32 @@ func setupSQLiteSchema(db *sql.DB) error {
 	return nil
 }
 
+// tableColumns returns the set of column names currently in the flows table.
+func tableColumns(db *sql.DB) (map[string]bool, error) {
+	rows, err := db.Query("SELECT name FROM pragma_table_info('flows')")
+	if err != nil {
+		return nil, fmt.Errorf("reading schema: %w", err)
+	}
+	defer rows.Close() // nolint:errcheck // error ignored, rows will be closed when done
+
+	names := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("reading schema: %w", err)
+		}
+		names[name] = true
+	}
+	return names, rows.Err()
+}
+
 // NewSQLiteStore opens (or creates) a SQLite database at the given path,
 // enables WAL mode, creates the flows table, and starts a background
 // pruning goroutine based on the configured retention and prune interval.
 func NewSQLiteStore(path string, retention, pruneInterval time.Duration) (*SQLiteStore, error) {
 	// Create the parent directory if needed (skipped for ":memory:" and bare filenames).
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0755) // nolint:errcheck // best-effort; sql.Open reports the real error
+		_ = os.MkdirAll(dir, 0750) // nolint:errcheck // best-effort; sql.Open reports the real error
 	}
 
 	db, err := sql.Open("sqlite", path)
@@ -248,10 +179,17 @@ func NewSQLiteStore(path string, retention, pruneInterval time.Duration) (*SQLit
 		return nil, fmt.Errorf("opening sqlite: %w", err)
 	}
 
-	// Enable WAL mode for concurrent reads during writes.
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		_ = db.Close() // nolint:errcheck // error ignored in cleanup path
-		return nil, fmt.Errorf("setting WAL mode: %w", err)
+	// One connection avoids SQLITE_BUSY errors between writers. It also has to be
+	// set first because pragmas apply per connection.
+	db.SetMaxOpenConns(1)
+
+	// WAL survives crashes with synchronous=NORMAL and then only syncs at
+	// checkpoints, instead of once per received datagram.
+	for _, pragma := range []string{"journal_mode=WAL", "synchronous=NORMAL"} {
+		if _, err := db.Exec("PRAGMA " + pragma); err != nil {
+			_ = db.Close() // nolint:errcheck // error ignored in cleanup path
+			return nil, fmt.Errorf("setting %s: %w", pragma, err)
+		}
 	}
 
 	if err := setupSQLiteSchema(db); err != nil {
@@ -259,9 +197,9 @@ func NewSQLiteStore(path string, retention, pruneInterval time.Duration) (*SQLit
 		return nil, err
 	}
 
-	// SQLite uses file-level locking; limit to one open connection to avoid
-	// SQLITE_BUSY errors from concurrent writers.
-	db.SetMaxOpenConns(1)
+	if pruneInterval <= 0 {
+		pruneInterval = defaultPruneInterval // time.NewTicker panics on zero
+	}
 
 	s := &SQLiteStore{
 		db:            db,
@@ -279,14 +217,15 @@ func NewSQLiteStore(path string, retention, pruneInterval time.Duration) (*SQLit
 
 // Insert stores one or more flow records in the database.
 func (s *SQLiteStore) Insert(flows []model.Flow) error {
+	if len(flows) == 0 {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 
-	stmt, err := tx.Prepare(`INSERT INTO flows
-		(timestamp, src_addr, dst_addr, src_port, dst_port, protocol, bytes, packets, tcp_flags, tos, input_iface, output_iface, src_as, dst_as, duration_ns, exporter_ip, app_proto, app_category, rtt_us, throughput_bps, retransmissions, out_of_order, packet_loss, jitter_us, mos, src_mac, dst_mac, vlan_id, ether_type, nat_src_addr, nat_dst_addr, nat_src_port, nat_dst_port, nat_events, ipv6_flow_label, src_mask, dst_mask, is_multicast, icmp_type, icmp_code, ip_total_length, ip_header_length, ttl, udp_length, igmp_type, gateway, sys_init_time, tcp_ack_num, tcp_window_size)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(insertSQL)
 	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("prepare insert: %w", err)
@@ -295,17 +234,18 @@ func (s *SQLiteStore) Insert(flows []model.Flow) error {
 
 	// Reusing an argument slice over dynamic bulk inserts is faster for modernc.org/sqlite
 	// and minimizes garbage collection overhead in the loop.
-	args := make([]interface{}, 49)
+	args := make([]any, len(flowColumns))
+	now := time.Now()
 	for i := range flows {
 		f := &flows[i]
-		args[0] = f.Timestamp.UTC()
+		args[0] = storableTime(f.Timestamp, now)
 		args[1] = model.SafeIPString(f.SrcAddr)
 		args[2] = model.SafeIPString(f.DstAddr)
 		args[3] = f.SrcPort
 		args[4] = f.DstPort
 		args[5] = f.Protocol
-		args[6] = f.Bytes
-		args[7] = f.Packets
+		args[6] = storableInt(f.Bytes)
+		args[7] = storableInt(f.Packets)
 		args[8] = f.TCPFlags
 		args[9] = f.ToS
 		args[10] = f.InputIface
@@ -323,13 +263,13 @@ func (s *SQLiteStore) Insert(flows []model.Flow) error {
 		args[22] = f.PacketLoss
 		args[23] = f.JitterMicros
 		args[24] = f.MOS
-		args[25] = model.FormatMAC(f.SrcMAC)
-		args[26] = model.FormatMAC(f.DstMAC)
+		args[25] = f.SrcMAC.String()
+		args[26] = f.DstMAC.String()
 		args[27] = f.VLAN
 		args[28] = f.EtherType
 		// NAT fields
-		args[29] = model.SafeIPString(f.NatSrcAddr)
-		args[30] = model.SafeIPString(f.NatDstAddr)
+		args[29] = optionalIP(f.NatSrcAddr)
+		args[30] = optionalIP(f.NatDstAddr)
 		args[31] = f.NatSrcPort
 		args[32] = f.NatDstPort
 		args[33] = f.NatEvents
@@ -351,9 +291,9 @@ func (s *SQLiteStore) Insert(flows []model.Flow) error {
 		// IGMP fields
 		args[44] = f.IGMPType
 		// Routing fields
-		args[45] = model.SafeIPString(f.Gateway)
+		args[45] = optionalIP(f.Gateway)
 		// Timing fields
-		args[46] = f.SysInitTime.UTC()
+		args[46] = storableTime(f.SysInitTime, time.Time{})
 		// TCP details
 		args[47] = f.TCPAckNum
 		args[48] = f.TCPWindowSize
@@ -367,21 +307,48 @@ func (s *SQLiteStore) Insert(flows []model.Flow) error {
 	return tx.Commit()
 }
 
+// storableInt clamps v to SQLite's signed 64-bit range; the driver rejects
+// larger values, which would fail the whole batch.
+func storableInt(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+// storableTime converts t to the stored form. Years outside 0–9999 cannot be
+// parsed back and would break every later query, so fallback is stored instead.
+func storableTime(t, fallback time.Time) time.Time {
+	t = t.UTC()
+	if y := t.Year(); y < 0 || y > 9999 {
+		t = fallback.UTC()
+	}
+	return t.Round(0) // drop the monotonic clock reading
+}
+
+// optionalIP stores an address that may be absent; nil becomes "".
+func optionalIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+// parseOptionalIP is the inverse of optionalIP. Older databases stored
+// "0.0.0.0" for absent addresses.
+func parseOptionalIP(s string) net.IP {
+	if s == "" || s == "0.0.0.0" {
+		return nil
+	}
+	return net.ParseIP(s)
+}
+
 // Recent returns flow records from the last duration d, most recent first.
 // If limit > 0, at most limit records are returned.
 func (s *SQLiteStore) Recent(d time.Duration, limit int) ([]model.Flow, error) {
 	cutoff := time.Now().UTC().Add(-d)
 
-	query := "SELECT timestamp, src_addr, dst_addr, src_port, dst_port, protocol, " +
-		"bytes, packets, tcp_flags, tos, input_iface, output_iface, " +
-		"src_as, dst_as, duration_ns, exporter_ip, app_proto, app_category, " +
-		"rtt_us, throughput_bps, retransmissions, out_of_order, packet_loss, " +
-		"jitter_us, mos, src_mac, dst_mac, vlan_id, ether_type, " +
-		"nat_src_addr, nat_dst_addr, nat_src_port, nat_dst_port, nat_events, " +
-		"ipv6_flow_label, src_mask, dst_mask, is_multicast, " +
-		"icmp_type, icmp_code, ip_total_length, ip_header_length, ttl, " +
-		"udp_length, igmp_type, gateway, sys_init_time, tcp_ack_num, tcp_window_size " +
-		"FROM flows WHERE timestamp >= ? ORDER BY timestamp DESC"
+	query := selectSQL + " WHERE timestamp >= ? ORDER BY timestamp DESC"
 
 	var rows *sql.Rows
 	var err error
@@ -460,12 +427,15 @@ func (s *SQLiteStore) Recent(d time.Duration, limit int) ([]model.Flow, error) {
 			f.DstMAC, _ = net.ParseMAC(dstMAC)
 		}
 		// NAT fields
-		f.NatSrcAddr = net.ParseIP(natSrcAddr)
-		f.NatDstAddr = net.ParseIP(natDstAddr)
+		f.NatSrcAddr = parseOptionalIP(natSrcAddr)
+		f.NatDstAddr = parseOptionalIP(natDstAddr)
 		// Network addressing fields
 		f.IsMulticast = isMulticastBit != 0
 		// Routing fields
-		f.Gateway = net.ParseIP(gateway)
+		f.Gateway = parseOptionalIP(gateway)
+		if f.SysInitTime.Unix() == 0 {
+			f.SysInitTime = time.Time{} // column default: unknown
+		}
 		flows = append(flows, f)
 	}
 
@@ -521,11 +491,24 @@ type TimeSeriesPoint struct {
 	FlowCount    int64
 }
 
+// totalToUint64 converts a TOTAL() aggregate. TOTAL is used rather than SUM
+// because SUM fails the whole query on integer overflow; the result is exact up
+// to 2^53 (9 PB).
+func totalToUint64(v float64) uint64 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= math.MaxUint64 {
+		return math.MaxUint64
+	}
+	return uint64(v)
+}
+
 // QueryReport runs an aggregated query over historical flows in SQLite.
 // groupBy must be one of: "src_addr", "dst_addr", "protocol", "app_proto",
 // "app_category", "dst_port", "src_as", "dst_as".
 // Results are sorted by total bytes descending, limited to 100 rows.
-func (s *SQLiteStore) QueryReport(start, end time.Time, groupBy string) ([]ReportRow, error) {
+func (s *SQLiteStore) QueryReport(start, end time.Time, groupBy, metric string) ([]ReportRow, error) {
 	// Whitelist allowed group-by columns to prevent SQL injection.
 	allowed := map[string]string{
 		"src_addr":     "src_addr",
@@ -542,12 +525,21 @@ func (s *SQLiteStore) QueryReport(start, end time.Time, groupBy string) ([]Repor
 	if !ok {
 		return nil, fmt.Errorf("invalid group-by column: %q", groupBy)
 	}
+	order, ok := map[string]string{
+		"":        "TOTAL(bytes)",
+		"bytes":   "TOTAL(bytes)",
+		"packets": "TOTAL(packets)",
+		"flows":   "COUNT(*)",
+	}[metric]
+	if !ok {
+		return nil, fmt.Errorf("invalid metric: %q", metric)
+	}
 
 	query := fmt.Sprintf(
-		`SELECT %s, SUM(bytes), SUM(packets), COUNT(*), AVG(bytes)
+		`SELECT %s, TOTAL(bytes), TOTAL(packets), COUNT(*), AVG(bytes)
 		 FROM flows WHERE timestamp >= ? AND timestamp <= ?
-		 GROUP BY %s ORDER BY SUM(bytes) DESC LIMIT 100`,
-		safeColumn, safeColumn,
+		 GROUP BY %s ORDER BY %s DESC LIMIT 100`,
+		safeColumn, safeColumn, order,
 	)
 
 	rows, err := s.db.Query(query, start.UTC(), end.UTC())
@@ -559,9 +551,11 @@ func (s *SQLiteStore) QueryReport(start, end time.Time, groupBy string) ([]Repor
 	var results []ReportRow //nolint:prealloc // row count unknown before iteration
 	for rows.Next() {
 		var r ReportRow
-		if err := rows.Scan(&r.GroupKey, &r.TotalBytes, &r.TotalPackets, &r.FlowCount, &r.AvgBytes); err != nil {
+		var bytes, packets float64
+		if err := rows.Scan(&r.GroupKey, &bytes, &packets, &r.FlowCount, &r.AvgBytes); err != nil {
 			return nil, fmt.Errorf("scan report row: %w", err)
 		}
+		r.TotalBytes, r.TotalPackets = totalToUint64(bytes), totalToUint64(packets)
 		results = append(results, r)
 	}
 	return results, rows.Err()
@@ -580,7 +574,7 @@ func (s *SQLiteStore) QueryTimeSeries(start, end time.Time, bucketSec int) ([]Ti
 		`SELECT datetime(
 		    (CAST(strftime('%%s', substr(timestamp, 1, 19)) AS INTEGER) / %d) * %d,
 		    'unixepoch') AS bucket,
-		  SUM(bytes), SUM(packets), COUNT(*)
+		  TOTAL(bytes), TOTAL(packets), COUNT(*)
 		 FROM flows WHERE timestamp >= ? AND timestamp <= ?
 		 GROUP BY bucket ORDER BY bucket`, bucketSec, bucketSec,
 	)
@@ -594,17 +588,23 @@ func (s *SQLiteStore) QueryTimeSeries(start, end time.Time, bucketSec int) ([]Ti
 	var points []TimeSeriesPoint //nolint:prealloc // row count unknown before iteration
 	for rows.Next() {
 		var p TimeSeriesPoint
-		if err := rows.Scan(&p.Bucket, &p.TotalBytes, &p.TotalPackets, &p.FlowCount); err != nil {
+		var bytes, packets float64
+		if err := rows.Scan(&p.Bucket, &bytes, &packets, &p.FlowCount); err != nil {
 			return nil, fmt.Errorf("scan timeseries: %w", err)
 		}
+		p.TotalBytes, p.TotalPackets = totalToUint64(bytes), totalToUint64(packets)
 		points = append(points, p)
 	}
 	return points, rows.Err()
 }
 
-// Close stops the pruning goroutine and closes the database.
+// Close stops the pruning goroutine and closes the database. It is safe to call
+// more than once.
 func (s *SQLiteStore) Close() error {
-	close(s.stopPrune)
-	s.pruneWg.Wait()
-	return s.db.Close()
+	s.closeOnce.Do(func() {
+		close(s.stopPrune)
+		s.pruneWg.Wait()
+		s.closeErr = s.db.Close()
+	})
+	return s.closeErr
 }

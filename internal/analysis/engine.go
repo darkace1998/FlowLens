@@ -1,7 +1,7 @@
 package analysis
 
 import (
-	"fmt"
+	"net"
 	"sort"
 	"sync"
 	"time"
@@ -20,28 +20,20 @@ func queryWindow(cfg config.AnalysisConfig) time.Duration {
 	return 10 * time.Minute
 }
 
-// formatWindowShort returns a compact human-friendly window string
-// (e.g. "10m", "5m 30s", "1h 30m") for use in advisory descriptions.
-func formatWindowShort(d time.Duration) string {
-	if d < time.Second {
-		return d.String()
+// ipKey converts an address to a fixed-size map key. IPv4 addresses map to the
+// same key in 4- and 16-byte form; a nil address yields the zero key.
+func ipKey(ip net.IP) [16]byte {
+	var k [16]byte
+	copy(k[:], ip.To16())
+	return k
+}
+
+// ipKeyString formats an ipKey result for display.
+func ipKeyString(k [16]byte) string {
+	if k == ([16]byte{}) {
+		return "0.0.0.0"
 	}
-	totalSecs := int(d.Seconds())
-	h := totalSecs / 3600
-	m := (totalSecs % 3600) / 60
-	s := totalSecs % 60
-	switch {
-	case h > 0 && m > 0:
-		return fmt.Sprintf("%dh %dm", h, m)
-	case h > 0:
-		return fmt.Sprintf("%dh", h)
-	case m > 0 && s > 0:
-		return fmt.Sprintf("%dm %ds", m, s)
-	case m > 0:
-		return fmt.Sprintf("%dm", m)
-	default:
-		return fmt.Sprintf("%ds", s)
-	}
+	return net.IP(k[:]).String()
 }
 
 // Analyzer is the interface that all analysis modules must implement.
@@ -67,7 +59,9 @@ type Engine struct {
 	wg       sync.WaitGroup
 }
 
-// maxAdvisoryHistory is the maximum number of advisories to retain.
+// maxAdvisoryHistory limits the history. Resolved advisories beyond it are
+// dropped; active ones are always kept, because dropping one would make the next
+// run report it as new again.
 const maxAdvisoryHistory = 100
 
 // NewEngine creates a new analysis engine with the given config, storage, and analyzers.
@@ -92,7 +86,11 @@ func (e *Engine) Start() {
 		// Run immediately on start.
 		e.runAll()
 
-		ticker := time.NewTicker(e.cfg.Interval)
+		interval := e.cfg.Interval
+		if interval <= 0 {
+			interval = time.Minute // time.NewTicker panics on zero
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		for {
@@ -113,8 +111,8 @@ func (e *Engine) Stop() {
 	e.wg.Wait()
 }
 
-// Advisories returns a copy of the current advisories sorted by severity
-// (CRITICAL first, then WARNING, then INFO).
+// Advisories returns a copy of the advisory history: active before resolved,
+// then by severity (CRITICAL first), then newest first.
 func (e *Engine) Advisories() []Advisory {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -150,48 +148,49 @@ func (e *Engine) runAll() {
 		newAdvisories = append(newAdvisories, results...)
 	}
 
-	// Build a set of currently-active advisory titles for quick lookup.
-	activeSet := make(map[string]struct{}, len(newAdvisories))
-	for _, a := range newAdvisories {
-		activeSet[a.Title] = struct{}{}
-	}
-
 	now := time.Now()
+	current := mergeByTitle(newAdvisories)
 
-	var added []Advisory
+	// notify holds advisories that are new or have become more severe.
+	var notify []Advisory
 
 	e.mu.Lock()
 
-	// Mark previously-active advisories as resolved if they are no longer reported.
+	// Refresh advisories that are still reported and resolve the others. The
+	// timestamp keeps showing when the condition was first seen.
 	for i := range e.advisories {
-		if e.advisories[i].Resolved {
+		old := &e.advisories[i]
+		if old.Resolved {
 			continue
 		}
-		if _, stillActive := activeSet[e.advisories[i].Title]; !stillActive {
-			e.advisories[i].Resolved = true
-			e.advisories[i].ResolvedAt = now
+		latest, stillActive := current[old.Title]
+		if !stillActive {
+			old.Resolved = true
+			old.ResolvedAt = now
+			continue
 		}
+		if latest.Severity > old.Severity {
+			notify = append(notify, latest)
+		}
+		old.Severity = latest.Severity
+		old.Description = latest.Description
+		old.Action = latest.Action
+		delete(current, old.Title)
 	}
 
-	// Build a set of existing advisory titles to avoid duplicating active ones.
-	existingActive := make(map[string]struct{})
-	for _, a := range e.advisories {
-		if !a.Resolved {
-			existingActive[a.Title] = struct{}{}
-		}
-	}
-
-	// Append genuinely new advisories.
+	// What is left was not active before. Iterate the original slice to keep the
+	// analyzers' order.
 	for _, a := range newAdvisories {
-		if _, exists := existingActive[a.Title]; !exists {
-			e.advisories = append(e.advisories, a)
-			added = append(added, a)
+		if latest, isNew := current[a.Title]; isNew {
+			e.advisories = append(e.advisories, latest)
+			notify = append(notify, latest)
+			delete(current, a.Title)
 		}
 	}
 
 	// Sort: active before resolved, then CRITICAL > WARNING > INFO,
 	// then by timestamp (most recent first).
-	sort.Slice(e.advisories, func(i, j int) bool {
+	sort.SliceStable(e.advisories, func(i, j int) bool {
 		// Active advisories come before resolved ones.
 		if e.advisories[i].Resolved != e.advisories[j].Resolved {
 			return !e.advisories[i].Resolved
@@ -202,13 +201,29 @@ func (e *Engine) runAll() {
 		return e.advisories[i].Timestamp.After(e.advisories[j].Timestamp)
 	})
 
-	// Trim to max history size, keeping most important/recent entries.
-	if len(e.advisories) > maxAdvisoryHistory {
-		e.advisories = e.advisories[:maxAdvisoryHistory]
+	// Active advisories sort first, so trimming only ever removes resolved ones.
+	keep := maxAdvisoryHistory
+	for keep < len(e.advisories) && !e.advisories[keep].Resolved {
+		keep++
+	}
+	if len(e.advisories) > keep {
+		e.advisories = e.advisories[:keep]
 	}
 
 	e.mu.Unlock()
 
 	// Send new advisories to webhook (outside lock).
-	sendWebhook(e.cfg.WebhookURL, added)
+	sendWebhook(e.cfg.WebhookURL, notify)
+}
+
+// mergeByTitle indexes advisories by title, keeping the most severe one when
+// several analyzers report the same title.
+func mergeByTitle(advisories []Advisory) map[string]Advisory {
+	m := make(map[string]Advisory, len(advisories))
+	for _, a := range advisories {
+		if prev, ok := m[a.Title]; !ok || a.Severity > prev.Severity {
+			m[a.Title] = a
+		}
+	}
+	return m
 }

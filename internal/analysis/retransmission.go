@@ -12,8 +12,8 @@ import (
 )
 
 // RetransmissionDetector identifies TCP flows with retransmissions, out-of-order
-// segments, or packet loss. It uses IPFIX/NetFlow counters when available, falling
-// back to a heuristic based on packet-to-byte ratio.
+// segments, or packet loss. It uses per-flow counters when available (packet
+// captures provide them), falling back to a heuristic based on packet size.
 type RetransmissionDetector struct{}
 
 func (RetransmissionDetector) Name() string { return "Retransmission Detector" }
@@ -21,6 +21,10 @@ func (RetransmissionDetector) Name() string { return "Retransmission Detector" }
 // smallPacketThreshold is the average bytes-per-packet below which a TCP flow
 // is considered to have abnormally small packets (likely retransmissions).
 const smallPacketThreshold = 100
+
+// bulkPacketThreshold is the average bytes-per-packet above which a direction
+// counts as a bulk transfer.
+const bulkPacketThreshold = 500
 
 // retransmissionMinPackets is the minimum packet count for a flow to be
 // considered — filters out noise from tiny flows.
@@ -48,7 +52,7 @@ func (RetransmissionDetector) Analyze(store storage.Storage, cfg config.Analysis
 	// Check if any flows have actual TCP counter data.
 	hasCounters := false
 	for _, f := range flows {
-		if f.Retransmissions > 0 || f.OutOfOrder > 0 || f.PacketLoss > 0 {
+		if f.Protocol == 6 && (f.Retransmissions > 0 || f.OutOfOrder > 0 || f.PacketLoss > 0) {
 			hasCounters = true
 			break
 		}
@@ -69,7 +73,7 @@ func (RetransmissionDetector) Analyze(store storage.Storage, cfg config.Analysis
 	return analyzeWithHeuristic(flows)
 }
 
-// analyzeWithCounters uses actual IPFIX/NetFlow TCP quality counters.
+// analyzeWithCounters uses actual TCP quality counters.
 func analyzeWithCounters(flows []model.Flow, retransThresh, criticalThresh float64) []Advisory {
 	type pairKey struct {
 		src, dst         string
@@ -86,9 +90,6 @@ func analyzeWithCounters(flows []model.Flow, retransThresh, criticalThresh float
 
 	for _, f := range flows {
 		if f.Protocol != 6 {
-			continue
-		}
-		if f.Retransmissions == 0 && f.OutOfOrder == 0 && f.PacketLoss == 0 {
 			continue
 		}
 		pk := pairKey{
@@ -118,6 +119,9 @@ func analyzeWithCounters(flows []model.Flow, retransThresh, criticalThresh float
 	var results []result
 
 	for pk, s := range pairs {
+		if s.retrans == 0 && s.ooo == 0 && s.loss == 0 {
+			continue
+		}
 		rate := 0.0
 		if s.packets > 0 {
 			rate = float64(s.retrans) / float64(s.packets) * 100
@@ -203,6 +207,11 @@ func analyzeWithHeuristic(flows []model.Flow) []Advisory {
 			continue
 		}
 		avg := float64(s.bytes) / float64(s.packets)
+		// The receiving side of a bulk transfer sends nothing but small ACKs.
+		reverse, ok := pairs[pairKey{src: pk.dst, dst: pk.src, srcPort: pk.dstPort, dstPort: pk.srcPort}]
+		if ok && reverse.bytes >= reverse.packets*bulkPacketThreshold {
+			continue
+		}
 		if avg < smallPacketThreshold {
 			results = append(results, result{pk: pk, avgBytes: avg, packets: s.packets})
 		}

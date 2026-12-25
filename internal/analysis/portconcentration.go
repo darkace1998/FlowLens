@@ -102,7 +102,7 @@ func (PortConcentrationDetector) Analyze(store storage.Storage, cfg config.Analy
 			Timestamp: now,
 			Title:     fmt.Sprintf("Port Concentration: %s:%d", r.pk.dstIP, r.pk.dstPort),
 			Description: fmt.Sprintf(
-				"%d unique sources connecting to %s:%d (%s bytes, %s packets). "+
+				"%d unique sources connecting to %s:%d (%s, %s packets). "+
 					"May indicate service overload, brute-force, or DDoS.",
 				r.sources, r.pk.dstIP, r.pk.dstPort,
 				util.FormatBytes(r.bytes), util.FormatCount(r.packets),

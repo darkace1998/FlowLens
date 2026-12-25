@@ -94,7 +94,7 @@ func (UDPFloodDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig
 			Timestamp: now,
 			Title:     fmt.Sprintf("UDP Flood Attack: %s", r.dstIP),
 			Description: fmt.Sprintf(
-				"%s received %s UDP packets (%s bytes) from %d unique sources. "+
+				"%s received %s UDP packets (%s) from %d unique sources. "+
 					"This strongly indicates a UDP flood attack.",
 				r.dstIP, util.FormatCount(r.stats.packets), util.FormatBytes(r.stats.bytes), len(r.stats.sources),
 			),

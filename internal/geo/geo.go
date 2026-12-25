@@ -28,7 +28,8 @@ type Info struct {
 // Lookup provides IP-to-geolocation resolution.
 type Lookup struct {
 	mu      sync.RWMutex
-	entries []rangeEntry // sorted by startIP for binary search
+	loaded  []rangeEntry // from CSV files, sorted by startIP; takes precedence
+	builtin []rangeEntry // well-known ranges, sorted by startIP
 }
 
 // rangeEntry represents a contiguous IP range with geo info.
@@ -40,12 +41,15 @@ type rangeEntry struct {
 
 // New creates a Lookup with built-in well-known IP ranges.
 func New() *Lookup {
-	l := &Lookup{}
-	l.entries = builtinRanges()
-	sort.Slice(l.entries, func(i, j int) bool {
-		return l.entries[i].startIP < l.entries[j].startIP
-	})
+	l := &Lookup{builtin: builtinRanges()}
+	sortRanges(l.builtin)
 	return l
+}
+
+func sortRanges(entries []rangeEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].startIP < entries[j].startIP
+	})
 }
 
 // LoadCSV loads a CSV GeoIP database file.
@@ -82,30 +86,40 @@ func (l *Lookup) LoadCSV(path string) error {
 
 		startIP, err1 := parseIPField(rec[0])
 		endIP, err2 := parseIPField(rec[1])
-		if err1 != nil || err2 != nil {
+		if err1 != nil || err2 != nil || startIP > endIP {
 			continue
+		}
+		country := csvValue(rec[2])
+		if country == "" {
+			continue // unallocated range
 		}
 
 		lat, _ := strconv.ParseFloat(strings.TrimSpace(rec[6]), 64)
 		lon, _ := strconv.ParseFloat(strings.TrimSpace(rec[7]), 64)
 
-		l.entries = append(l.entries, rangeEntry{
+		l.loaded = append(l.loaded, rangeEntry{
 			startIP: startIP,
 			endIP:   endIP,
 			info: Info{
-				Country:   strings.TrimSpace(rec[2]),
-				City:      strings.TrimSpace(rec[5]),
+				Country:   country,
+				City:      csvValue(rec[5]),
 				Latitude:  lat,
 				Longitude: lon,
 			},
 		})
 	}
 
-	sort.Slice(l.entries, func(i, j int) bool {
-		return l.entries[i].startIP < l.entries[j].startIP
-	})
-
+	sortRanges(l.loaded)
 	return nil
+}
+
+// csvValue trims a CSV field. IP2Location uses "-" for unknown values.
+func csvValue(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "-" {
+		return ""
+	}
+	return s
 }
 
 // Find looks up geolocation for an IP address string.
@@ -130,19 +144,23 @@ func (l *Lookup) Find(ipStr string) Info {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	// Binary search for the range containing this IP.
-	idx := sort.Search(len(l.entries), func(i int) bool {
-		return l.entries[i].startIP > ipNum
-	})
-	// idx is the first entry with startIP > ipNum, so check idx-1.
-	if idx > 0 {
-		e := l.entries[idx-1]
-		if ipNum >= e.startIP && ipNum <= e.endIP {
-			return e.info
-		}
+	if info, ok := findRange(l.loaded, ipNum); ok {
+		return info
 	}
+	info, _ := findRange(l.builtin, ipNum)
+	return info
+}
 
-	return Info{}
+// findRange binary-searches sorted, non-overlapping ranges for ip.
+func findRange(entries []rangeEntry, ip uint32) (Info, bool) {
+	// idx is the first entry starting after ip, so only idx-1 can contain it.
+	idx := sort.Search(len(entries), func(i int) bool {
+		return entries[i].startIP > ip
+	})
+	if idx > 0 && ip <= entries[idx-1].endIP {
+		return entries[idx-1].info, true
+	}
+	return Info{}, false
 }
 
 // parseIPField parses either a dotted-quad IP or a numeric IP string.
@@ -186,6 +204,10 @@ func isPrivate(ip uint32) bool {
 	}
 	// 127.0.0.0/8
 	if ip>>24 == 127 {
+		return true
+	}
+	// 169.254.0.0/16 (link-local)
+	if ip>>16 == 0xA9FE {
 		return true
 	}
 	// 0.0.0.0

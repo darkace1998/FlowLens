@@ -614,7 +614,7 @@ func TestFilterFlows(t *testing.T) {
 		for i := 0; i < len(kv); i += 2 {
 			q.Set(kv[i], kv[i+1])
 		}
-		return flowFiltersFromQuery(q)
+		return newFlowFilter(q, nil)
 	}
 
 	// Filter by port

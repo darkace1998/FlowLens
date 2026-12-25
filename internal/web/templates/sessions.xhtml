@@ -3,6 +3,18 @@
 {{define "content"}}
 <h1>Flow Sessions</h1>
 
+{{with .Import}}
+<div class="alert alert-info" role="status">
+  Imported {{.Packets}} packets.
+  {{if lt .Kept .Packets}}Only the last {{.Kept}} fit in memory (<code>storage.ring_buffer_capacity</code>).{{end}}
+  {{if .Truncated}}The file contains more packets than can be imported at once; the rest was skipped.{{end}}
+  {{if .Shifted}}Timestamps were shifted so that the capture ends now and shows up in the live views.{{end}}
+</div>
+{{end}}
+{{if .FilterErr}}
+<div class="alert alert-error" role="alert">{{.FilterErr}}</div>
+{{end}}
+
 <div class="stats-grid">
   <div class="stat-card">
     <div class="stat-label">Sessions</div>
@@ -26,13 +38,13 @@
       PCAP File
       <input type="file" name="pcap" accept=".pcap,.cap" required style="display:block;margin-top:.25rem" />
     </label>
-    <button type="submit">Import &amp; Analyze</button>
+    <button type="submit" class="btn">Import &amp; Analyze</button>
   </form>
   <p class="flow-summary" style="margin-top:.5rem">Upload a PCAP file (max 200 MB) to import packets as flows for analysis. Classic pcap format only; pcapng must be re-exported.</p>
 </div>
 
 <form class="filter-bar" method="get" action="/sessions">
-  <label>IP <input type="text" name="ip" value="{{.FilterIP}}" placeholder="Filter by IP address" /></label>
+  <label>IP <input type="text" name="ip" value="{{.FilterIP}}" placeholder="IP, prefix or CIDR" /></label>
   <button type="submit">Filter</button>
   <a href="/sessions" class="btn-clear">Clear</a>
 </form>
@@ -41,7 +53,7 @@
 {{if .FilterIP}}
 <p class="flow-summary">Showing sessions for host: <strong>{{.FilterIP}}</strong></p>
 {{else}}
-<p class="flow-summary">{{.TotalSessions}} bidirectional sessions sorted by traffic volume.</p>
+<p class="flow-summary">{{.TotalSessions}} bidirectional sessions in the last {{formatDuration .Window}}, sorted by traffic volume.</p>
 {{end}}
 <div class="panel">
   <div class="table-responsive">

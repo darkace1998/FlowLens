@@ -73,9 +73,9 @@ func (ProtocolDistribution) Analyze(store storage.Storage, cfg config.AnalysisCo
 			advisories = append(advisories, Advisory{
 				Severity:  sev,
 				Timestamp: now,
-				Title:     fmt.Sprintf("Protocol: %s (%.1f%%)", e.Name, pct),
+				Title:     fmt.Sprintf("Unusual Protocol Share: %s", e.Name),
 				Description: fmt.Sprintf(
-					"%s accounts for %.1f%% of traffic (%s bytes, %s packets).",
+					"%s accounts for %.1f%% of traffic (%s, %s packets).",
 					e.Name, pct, util.FormatBytes(e.Bytes), util.FormatCount(e.Packets),
 				),
 				Action: actionForProtocol(sev, e.Name, pct),

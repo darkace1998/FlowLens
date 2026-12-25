@@ -3,19 +3,19 @@ package web
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/darkace1998/FlowLens/internal/analysis"
@@ -253,20 +253,16 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	model.StitchFlows(flows)
 
 	// Apply interface filter if specified.
-	ifaceFilter := r.URL.Query().Get("iface")
+	ifaceFilter := strings.TrimSpace(r.URL.Query().Get("iface"))
 	if ifaceFilter != "" {
-		var filtered []model.Flow
-		ifVal, err := strconv.ParseUint(ifaceFilter, 10, 32)
-		if err == nil {
-			for _, f := range flows {
-				if f.InputIface == uint32(ifVal) || f.OutputIface == uint32(ifVal) {
-					filtered = append(filtered, f)
-				}
+		indexes := parseInterface(ifaceFilter, s.fullCfg.Collector.InterfaceNames)
+		filtered := make([]model.Flow, 0, len(flows))
+		for _, f := range flows {
+			if indexes[f.InputIface] || indexes[f.OutputIface] {
+				filtered = append(filtered, f)
 			}
-			flows = filtered
-		} else {
-			logging.Default().Warn("Invalid interface filter %q: %v", ifaceFilter, err)
 		}
+		flows = filtered
 	}
 
 	data := buildDashboardData(flows, window, s.fullCfg.Collector.InterfaceNames)
@@ -351,10 +347,7 @@ func buildDashboardData(flows []model.Flow, window time.Duration, ifaceNames map
 		}
 
 		// Aggregate by L7 application protocol.
-		appName := f.AppProto
-		if appName == "" {
-			appName = model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-		}
+		appName, catName := flowApp(&f)
 		if e, ok := appProtoMap[appName]; ok {
 			e.Bytes += f.Bytes
 			e.Packets += f.Packets
@@ -369,10 +362,6 @@ func buildDashboardData(flows []model.Flow, window time.Duration, ifaceNames map
 		}
 
 		// Aggregate by category.
-		catName := f.AppCat
-		if catName == "" {
-			catName = model.AppCategory(appName)
-		}
 		if e, ok := categoryMap[catName]; ok {
 			e.Bytes += f.Bytes
 			e.Packets += f.Packets
@@ -553,7 +542,7 @@ func buildChartTime(flows []model.Flow, window time.Duration) ([]string, []uint6
 
 	for i := 0; i < numBuckets; i++ {
 		t := now.Add(-effectiveWindow).Add(time.Duration(i) * bucketDur).Add(bucketDur / 2)
-		labels[i] = t.Format("15:04")
+		labels[i] = t.UTC().Format("15:04")
 	}
 
 	for _, f := range flows {
@@ -910,43 +899,35 @@ type FlowRow struct {
 	EtherType   string
 	TCPFlags    string
 	// NAT fields
-	NatSrcAddr   string
-	NatDstAddr   string
-	NatSrcPort   uint16
-	NatDstPort   uint16
-	NatEvents    string
+	NatSrcAddr string
+	NatDstAddr string
+	NatSrcPort uint16
+	NatDstPort uint16
+	NatEvents  string
 	// IPv6 fields
 	IPv6FlowLabel string
 	// Network addressing fields
-	SrcMask      uint8
-	DstMask      uint8
-	IsMulticast  string
+	SrcMask     uint8
+	DstMask     uint8
+	IsMulticast string
 	// ICMP fields
-	ICMPType     string
-	ICMPCode     string
+	ICMPType string
+	ICMPCode string
 	// IP header fields
-	IPTotalLength uint16
+	IPTotalLength  uint16
 	IPHeaderLength uint8
-	TTL          uint8
+	TTL            uint8
 	// UDP fields
-	UDPLength    uint16
+	UDPLength uint16
 	// IGMP fields
-	IGMPType     string
+	IGMPType string
 	// Routing fields
-	Gateway      string
+	Gateway string
 	// Timing fields
-	SysInitTime  string
+	SysInitTime string
 	// TCP details
-	TCPAckNum    uint32
+	TCPAckNum     uint32
 	TCPWindowSize uint16
-}
-
-// FilterPreset represents a saved filter configuration
-type FilterPreset struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Filters     string `json:"filters"` // URL-encoded query string
-	CreatedAt   string `json:"created_at"`
 }
 
 // FlowsPageData holds all data for the flows explorer template.
@@ -958,42 +939,15 @@ type FlowsPageData struct {
 	TotalPages int
 	HasPrev    bool
 	HasNext    bool
-	// Filter values for form persistence.
-	FilterSrcIP    string
-	FilterDstIP    string
-	FilterPort     string
-	FilterProtocol string
-	FilterIP       string // matches either src or dst
-	FilterAppProto string // filter by application protocol
-	FilterAppCat   string // filter by application category
-	FilterStart    string // filter by start time
-	FilterEnd      string // filter by end time
-	FilterBytesMin uint64 // filter by minimum bytes
-	FilterBytesMax uint64 // filter by maximum bytes
-	// Phase 2 filters
-	FilterTCPFlags  string // filter by TCP flags (SYN, ACK, etc.)
-	FilterToS       uint8  // filter by ToS/DSCP value
-	FilterInIface   string // filter by input interface
-	FilterOutIface  string // filter by output interface
-	FilterSrcAS     uint32 // filter by source AS number
-	FilterDstAS     uint32 // filter by destination AS number
-	FilterSrcMAC    string // filter by source MAC address
-	FilterDstMAC    string // filter by destination MAC address
-	FilterVLAN      uint16 // filter by VLAN ID
-	FilterEtherType uint16 // filter by ethernet type
-	FilterExporter  string // filter by exporter IP address
-	// TCP Quality filters
-	FilterRTTMin     int64   // filter by minimum RTT (microseconds)
-	FilterRTTMax     int64   // filter by maximum RTT (microseconds)
-	FilterRetransMin uint32  // filter by minimum retransmissions
-	FilterOOOMin     uint32  // filter by minimum out-of-order packets
-	FilterLossMin    uint32  // filter by minimum packet loss
-	FilterJitterMin  int64   // filter by minimum jitter (microseconds)
-	FilterJitterMax  int64   // filter by maximum jitter (microseconds)
-	FilterMOSMin     float32 // filter by minimum MOS score
-	// Phase 3: Filter presets
-	FilterPresets   []FilterPreset // list of saved filter presets
-	FilterPresetErr string         // error message for preset operations
+	// Filters holds the active filters by query parameter; FilterQuery is the
+	// same as an encoded query string for links.
+	Filters     url.Values
+	FilterQuery template.URL
+	FilterErr   string
+	Presets     []FilterPreset
+	Notice      presetNotice
+
+	AdvancedFilters bool // open the advanced section because one of its filters is set
 }
 
 // --- Flow Explorer handler ---
@@ -1008,7 +962,7 @@ func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 		pageSize = 50
 	}
 
-	ff := flowFiltersFromQuery(r.URL.Query())
+	ff := newFlowFilter(r.URL.Query(), s.fullCfg.Collector.InterfaceNames)
 
 	// Fetch all recent flows from the ring buffer using the configured window.
 	recentWindow := s.fullCfg.Storage.RingBufferDuration
@@ -1049,13 +1003,7 @@ func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 
 	pageFlows := make([]FlowRow, 0, end-start)
 	for _, f := range filtered[start:end] {
-		appProto := f.AppProto
-		appCat := f.AppCat
-		// Fallback for flows without pre-computed classification.
-		if appProto == "" {
-			appProto = model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-			appCat = model.AppCategory(appProto)
-		}
+		appProto, appCat := flowApp(&f)
 		srcAddr := model.SafeIPString(f.SrcAddr)
 		dstAddr := model.SafeIPString(f.DstAddr)
 		var srcCountry, dstCountry string
@@ -1076,36 +1024,26 @@ func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 				dstCountry = c
 			}
 		}
-		// Format NAT addresses
-		natSrcAddr := model.SafeIPString(f.NatSrcAddr)
-		natDstAddr := model.SafeIPString(f.NatDstAddr)
-		if natSrcAddr == "0.0.0.0" {
-			natSrcAddr = "—"
-		}
-		if natDstAddr == "0.0.0.0" {
-			natDstAddr = "—"
-		}
-		
-		// Format Gateway
-		gateway := model.SafeIPString(f.Gateway)
-		if gateway == "0.0.0.0" {
-			gateway = "—"
-		}
-		
 		// Format SysInitTime
 		sysInitTime := "—"
 		if !f.SysInitTime.IsZero() {
-			sysInitTime = f.SysInitTime.Format("15:04:05")
+			sysInitTime = f.SysInitTime.UTC().Format("2006-01-02 15:04:05")
 		}
-		
+
 		// Format IsMulticast
 		isMulticast := "—"
 		if f.IsMulticast {
 			isMulticast = "Yes"
 		}
-		
+
+		icmpType, icmpCode := "—", "—"
+		if isICMP(f.Protocol) {
+			icmpType = model.FormatICMPType(f.ICMPType)
+			icmpCode = model.FormatICMPCode(f.ICMPType, f.ICMPCode)
+		}
+
 		pageFlows = append(pageFlows, FlowRow{
-			Timestamp:   f.Timestamp.Format("15:04:05"),
+			Timestamp:   f.Timestamp.UTC().Format("15:04:05"),
 			SrcAddr:     srcAddr,
 			DstAddr:     dstAddr,
 			SrcPort:     f.SrcPort,
@@ -1136,81 +1074,52 @@ func (s *Server) handleFlows(w http.ResponseWriter, r *http.Request) {
 			EtherType:   model.FormatEtherType(f.EtherType),
 			TCPFlags:    model.FormatTCPFlags(f.TCPFlags),
 			// NAT fields
-			NatSrcAddr:   natSrcAddr,
-			NatDstAddr:   natDstAddr,
-			NatSrcPort:   f.NatSrcPort,
-			NatDstPort:   f.NatDstPort,
-			NatEvents:    model.FormatNATEvents(f.NatEvents),
+			NatSrcAddr: optionalIP(f.NatSrcAddr, "—"),
+			NatDstAddr: optionalIP(f.NatDstAddr, "—"),
+			NatSrcPort: f.NatSrcPort,
+			NatDstPort: f.NatDstPort,
+			NatEvents:  model.FormatNATEvents(f.NatEvents),
 			// IPv6 fields
 			IPv6FlowLabel: formatIPv6FlowLabel(f.IPv6FlowLabel),
 			// Network addressing fields
-			SrcMask:      f.SrcMask,
-			DstMask:      f.DstMask,
-			IsMulticast:  isMulticast,
+			SrcMask:     f.SrcMask,
+			DstMask:     f.DstMask,
+			IsMulticast: isMulticast,
 			// ICMP fields
-			ICMPType:     model.FormatICMPType(f.ICMPType),
-			ICMPCode:     model.FormatICMPCode(f.ICMPType, f.ICMPCode),
+			ICMPType: icmpType,
+			ICMPCode: icmpCode,
 			// IP header fields
-			IPTotalLength: f.IPTotalLength,
+			IPTotalLength:  f.IPTotalLength,
 			IPHeaderLength: f.IPHeaderLength,
-			TTL:          f.TTL,
+			TTL:            f.TTL,
 			// UDP fields
-			UDPLength:    f.UDPLength,
+			UDPLength: f.UDPLength,
 			// IGMP fields
-			IGMPType:     model.FormatIGMPType(f.IGMPType),
+			IGMPType: model.FormatIGMPType(f.IGMPType),
 			// Routing fields
-			Gateway:      gateway,
+			Gateway: optionalIP(f.Gateway, "—"),
 			// Timing fields
-			SysInitTime:  sysInitTime,
+			SysInitTime: sysInitTime,
 			// TCP details
-			TCPAckNum:    f.TCPAckNum,
+			TCPAckNum:     f.TCPAckNum,
 			TCPWindowSize: f.TCPWindowSize,
 		})
 	}
 
 	data := FlowsPageData{
-		Flows:          pageFlows,
-		Page:           page,
-		PageSize:       pageSize,
-		TotalFlows:     totalFlows,
-		TotalPages:     totalPages,
-		HasPrev:        page > 1,
-		HasNext:        page < totalPages,
-		FilterSrcIP:    ff.srcIP,
-		FilterDstIP:    ff.dstIP,
-		FilterPort:     ff.port,
-		FilterProtocol: ff.proto,
-		FilterIP:       ff.ip,
-		FilterAppProto: ff.appProto,
-		FilterAppCat:   ff.appCat,
-		FilterStart:    ff.start,
-		FilterEnd:      ff.end,
-		FilterBytesMin: u64val(ff.bytesMin),
-		FilterBytesMax: u64val(ff.bytesMax),
-		// Phase 2 filters
-		FilterTCPFlags:  ff.tcpFlags,
-		FilterToS:       u8val(ff.tos),
-		FilterInIface:   ff.inIface,
-		FilterOutIface:  ff.outIface,
-		FilterSrcAS:     u32val(ff.srcAS),
-		FilterDstAS:     u32val(ff.dstAS),
-		FilterSrcMAC:    ff.srcMAC,
-		FilterDstMAC:    ff.dstMAC,
-		FilterVLAN:      u16val(ff.vlan),
-		FilterEtherType: u16val(ff.etherType),
-		FilterExporter:  ff.exporter,
-		// TCP Quality filters
-		FilterRTTMin:     i64val(ff.rttMin),
-		FilterRTTMax:     i64val(ff.rttMax),
-		FilterRetransMin: u32val(ff.retransMin),
-		FilterOOOMin:     u32val(ff.oooMin),
-		FilterLossMin:    u32val(ff.lossMin),
-		FilterJitterMin:  i64val(ff.jitterMin),
-		FilterJitterMax:  i64val(ff.jitterMax),
-		FilterMOSMin:     f32val(ff.mosMin),
-		// Phase 3: Filter presets
-		FilterPresets:   s.getFilterPresets(),
-		FilterPresetErr: strings.TrimSpace(r.URL.Query().Get("preset_err")),
+		Flows:           pageFlows,
+		Page:            page,
+		PageSize:        pageSize,
+		TotalFlows:      totalFlows,
+		TotalPages:      totalPages,
+		HasPrev:         page > 1,
+		HasNext:         page < totalPages,
+		Filters:         ff.params,
+		FilterQuery:     template.URL(ff.params.Encode()), //nolint:gosec // url.Values.Encode escapes everything
+		FilterErr:       ff.errorMessage(),
+		Presets:         s.filterPresets(),
+		AdvancedFilters: ff.hasAdvanced(),
+		Notice:          presetNotices[r.URL.Query().Get("preset")],
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1226,7 +1135,11 @@ func (s *Server) handleFlowsExport(w http.ResponseWriter, r *http.Request) {
 		format = "csv"
 	}
 
-	ff := flowFiltersFromQuery(r.URL.Query())
+	ff := newFlowFilter(r.URL.Query(), s.fullCfg.Collector.InterfaceNames)
+	if msg := ff.errorMessage(); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
 
 	recentWindow := s.fullCfg.Storage.RingBufferDuration
 	if recentWindow <= 0 {
@@ -1260,14 +1173,9 @@ func (s *Server) handleFlowsExport(w http.ResponseWriter, r *http.Request) {
 		}
 		out := make([]exportFlow, 0, len(filtered))
 		for _, f := range filtered {
-			appProto := f.AppProto
-			appCat := f.AppCat
-			if appProto == "" {
-				appProto = model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-				appCat = model.AppCategory(appProto)
-			}
+			appProto, appCat := flowApp(&f)
 			out = append(out, exportFlow{
-				Timestamp: f.Timestamp.Format(time.RFC3339),
+				Timestamp: f.Timestamp.UTC().Format(time.RFC3339),
 				SrcAddr:   model.SafeIPString(f.SrcAddr),
 				DstAddr:   model.SafeIPString(f.DstAddr),
 				SrcPort:   f.SrcPort,
@@ -1289,14 +1197,9 @@ func (s *Server) handleFlowsExport(w http.ResponseWriter, r *http.Request) {
 		csvWriter := csv.NewWriter(w)
 		_ = csvWriter.Write([]string{"timestamp", "src_addr", "dst_addr", "src_port", "dst_port", "protocol", "bytes", "packets", "duration", "app_proto", "category"})
 		for _, f := range filtered {
-			appProto := f.AppProto
-			appCat := f.AppCat
-			if appProto == "" {
-				appProto = model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-				appCat = model.AppCategory(appProto)
-			}
+			appProto, appCat := flowApp(&f)
 			_ = csvWriter.Write([]string{
-				f.Timestamp.Format(time.RFC3339),
+				f.Timestamp.UTC().Format(time.RFC3339),
 				model.SafeIPString(f.SrcAddr),
 				model.SafeIPString(f.DstAddr),
 				fmt.Sprintf("%d", f.SrcPort),
@@ -1413,450 +1316,6 @@ func applyNumericFilter(value, filterValue float64, op FilterOperator) bool {
 	default:
 		return true
 	}
-}
-
-// flowFilter holds parsed flow-explorer filter parameters. Numeric fields are
-// pointers so an explicit 0 is distinguishable from "not set".
-type flowFilter struct {
-	srcIP, dstIP, port, proto, ip, appProto, appCat string
-	start, end                                       string
-	bytesMin, bytesMax                               *uint64
-	tcpFlags                                         string
-	tos                                              *uint8
-	inIface, outIface                                string
-	srcAS, dstAS                                     *uint32
-	srcMAC, dstMAC                                   string
-	vlan                                             *uint16
-	etherType                                        *uint16
-	exporter                                         string
-	rttMin, rttMax                                   *int64
-	retransMin, oooMin, lossMin                      *uint32
-	jitterMin, jitterMax                             *int64
-	mosMin                                           *float32
-}
-
-func (f flowFilter) empty() bool {
-	return f.srcIP == "" && f.dstIP == "" && f.port == "" && f.proto == "" && f.ip == "" &&
-		f.appProto == "" && f.appCat == "" && f.start == "" && f.end == "" &&
-		f.bytesMin == nil && f.bytesMax == nil && f.tcpFlags == "" && f.tos == nil &&
-		f.inIface == "" && f.outIface == "" && f.srcAS == nil && f.dstAS == nil &&
-		f.srcMAC == "" && f.dstMAC == "" && f.vlan == nil && f.etherType == nil &&
-		f.exporter == "" && f.rttMin == nil && f.rttMax == nil && f.retransMin == nil &&
-		f.oooMin == nil && f.lossMin == nil && f.jitterMin == nil && f.jitterMax == nil && f.mosMin == nil
-}
-
-// flowFiltersFromQuery parses all flow-explorer filter parameters from URL query values.
-func flowFiltersFromQuery(q url.Values) flowFilter {
-	get := func(key string) string { return strings.TrimSpace(q.Get(key)) }
-	f := flowFilter{
-		srcIP:     get("src_ip"),
-		dstIP:     get("dst_ip"),
-		port:      get("port"),
-		proto:     get("protocol"),
-		ip:        get("ip"),
-		appProto:  get("app_proto"),
-		appCat:    get("app_cat"),
-		start:     get("start"),
-		end:       get("end"),
-		tcpFlags:  get("tcp_flags"),
-		inIface:   get("in_iface"),
-		outIface:  get("out_iface"),
-		srcMAC:    get("src_mac"),
-		dstMAC:    get("dst_mac"),
-		exporter:  get("exporter"),
-	}
-	if v := get("bytes_min"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-			f.bytesMin = &n
-		}
-	}
-	if v := get("bytes_max"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-			f.bytesMax = &n
-		}
-	}
-	if v := get("tos"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 8); err == nil {
-			u := uint8(n)
-			f.tos = &u
-		}
-	}
-	if v := get("src_as"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
-			u := uint32(n)
-			f.srcAS = &u
-		}
-	}
-	if v := get("dst_as"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
-			u := uint32(n)
-			f.dstAS = &u
-		}
-	}
-	if v := get("vlan"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 16); err == nil {
-			u := uint16(n)
-			f.vlan = &u
-		}
-	}
-	if v := get("ether_type"); v != "" {
-		if et, ok := parseEtherType(v); ok {
-			f.etherType = &et
-		}
-	}
-	if v := get("rtt_min"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			f.rttMin = &n
-		}
-	}
-	if v := get("rtt_max"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			f.rttMax = &n
-		}
-	}
-	if v := get("retrans_min"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
-			u := uint32(n)
-			f.retransMin = &u
-		}
-	}
-	if v := get("ooo_min"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
-			u := uint32(n)
-			f.oooMin = &u
-		}
-	}
-	if v := get("loss_min"); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
-			u := uint32(n)
-			f.lossMin = &u
-		}
-	}
-	if v := get("jitter_min"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			f.jitterMin = &n
-		}
-	}
-	if v := get("jitter_max"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			f.jitterMax = &n
-		}
-	}
-	if v := get("mos_min"); v != "" {
-		if n, err := strconv.ParseFloat(v, 32); err == nil {
-			fl := float32(n)
-			f.mosMin = &fl
-		}
-	}
-	return f
-}
-
-// parseEtherType parses an EtherType filter value: hex with a 0x prefix
-// (e.g. "0x0800") or plain decimal (e.g. "2048").
-func parseEtherType(s string) (uint16, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, false
-	}
-	if strings.HasPrefix(strings.ToLower(s), "0x") {
-		v, err := strconv.ParseUint(s[2:], 16, 16)
-		if err != nil {
-			return 0, false
-		}
-		return uint16(v), true
-	}
-	v, err := strconv.ParseUint(s, 10, 16)
-	if err != nil {
-		return 0, false
-	}
-	return uint16(v), true
-}
-
-// parseTimeFilter parses a time-range filter value. Accepts RFC3339 as well as the
-// naive formats produced by <input type="datetime-local"> ("2006-01-02T15:04[:05]"),
-// which are interpreted as UTC (consistent with the reports page).
-func parseTimeFilter(s string) (time.Time, bool) {
-	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05", "2006-01-02T15:04"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
-
-func u64val(p *uint64) uint64 { if p == nil { return 0 }; return *p }
-func u32val(p *uint32) uint32 { if p == nil { return 0 }; return *p }
-func u16val(p *uint16) uint16 { if p == nil { return 0 }; return *p }
-func u8val(p *uint8) uint8    { if p == nil { return 0 }; return *p }
-func i64val(p *int64) int64   { if p == nil { return 0 }; return *p }
-func f32val(p *float32) float32 { if p == nil { return 0 }; return *p }
-
-func filterFlows(flows []model.Flow, ff flowFilter) []model.Flow {
-	if ff.empty() {
-		return flows
-	}
-
-	// Parse TCP flags filter
-	var tcpFlagsNum uint8
-	tcpFlagsFilterSet := false
-	if ff.tcpFlags != "" {
-		// Parse TCP flags (e.g., "SYN", "SYN,ACK", "0x12")
-		tcpFlagsClean := strings.ReplaceAll(strings.ToUpper(ff.tcpFlags), " ", "")
-		// Try to parse as hex first (0x12 = SYN+ACK)
-		if strings.HasPrefix(tcpFlagsClean, "0X") {
-			if val, err := strconv.ParseUint(tcpFlagsClean[2:], 16, 8); err == nil {
-				tcpFlagsNum = uint8(val)
-				tcpFlagsFilterSet = true
-			}
-		} else {
-			// Parse as flag names
-			var flags uint8
-			for _, flag := range strings.Split(tcpFlagsClean, ",") {
-				switch flag {
-				case "FIN":
-					flags |= 0x01
-				case "SYN":
-					flags |= 0x02
-				case "RST":
-					flags |= 0x04
-				case "PSH":
-					flags |= 0x08
-				case "ACK":
-					flags |= 0x10
-				case "URG":
-					flags |= 0x20
-				case "ECE":
-					flags |= 0x40
-				case "CWR":
-					flags |= 0x80
-				}
-			}
-			if flags > 0 {
-				tcpFlagsNum = flags
-				tcpFlagsFilterSet = true
-			}
-		}
-	}
-
-	var portNum uint16
-	portFilterSet := false
-	if ff.port != "" {
-		p, err := strconv.ParseUint(ff.port, 10, 16)
-		if err != nil {
-			return nil
-		}
-		portNum = uint16(p)
-		portFilterSet = true
-	}
-
-	var protoNum uint8
-	protoFilterSet := false
-	if ff.proto != "" {
-		switch strings.ToLower(ff.proto) {
-		case "tcp", "6":
-			protoNum = 6
-			protoFilterSet = true
-		case "udp", "17":
-			protoNum = 17
-			protoFilterSet = true
-		case "icmp", "1":
-			protoNum = 1
-			protoFilterSet = true
-		default:
-			p, err := strconv.ParseUint(ff.proto, 10, 8)
-			if err != nil {
-				return nil
-			}
-			protoNum = uint8(p)
-			protoFilterSet = true
-		}
-	}
-
-	// Parse time range filters (RFC3339 or datetime-local "YYYY-MM-DDTHH:MM[:SS]").
-	var startTime, endTime *time.Time
-	if ff.start != "" {
-		t, ok := parseTimeFilter(ff.start)
-		if !ok {
-			return nil // fail closed on unparseable time filter
-		}
-		startTime = &t
-	}
-	if ff.end != "" {
-		t, ok := parseTimeFilter(ff.end)
-		if !ok {
-			return nil
-		}
-		endTime = &t
-	}
-
-	result := make([]model.Flow, 0, len(flows))
-	for _, f := range flows {
-		if ff.srcIP != "" && !matchIP(f.SrcAddr, ff.srcIP) {
-			continue
-		}
-		if ff.dstIP != "" && !matchIP(f.DstAddr, ff.dstIP) {
-			continue
-		}
-		if ff.ip != "" && !matchIP(f.SrcAddr, ff.ip) && !matchIP(f.DstAddr, ff.ip) {
-			continue
-		}
-		if portFilterSet && f.SrcPort != portNum && f.DstPort != portNum {
-			continue
-		}
-		if protoFilterSet && f.Protocol != protoNum {
-			continue
-		}
-		// Filter by application protocol
-		if ff.appProto != "" {
-			app := model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-			if !strings.EqualFold(app, ff.appProto) {
-				continue
-			}
-		}
-		// Filter by application category
-		if ff.appCat != "" {
-			app := model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort)
-			cat := model.AppCategory(app)
-			if !strings.EqualFold(cat, ff.appCat) {
-				continue
-			}
-		}
-		// Filter by time range
-		if startTime != nil && f.Timestamp.Before(*startTime) {
-			continue
-		}
-		if endTime != nil && f.Timestamp.After(*endTime) {
-			continue
-		}
-		// Filter by bytes range
-		if ff.bytesMin != nil && f.Bytes < *ff.bytesMin {
-			continue
-		}
-		if ff.bytesMax != nil && f.Bytes > *ff.bytesMax {
-			continue
-		}
-		// Filter by TCP flags
-		if tcpFlagsFilterSet && f.TCPFlags != tcpFlagsNum {
-			continue
-		}
-		// Filter by ToS/DSCP
-		if ff.tos != nil && f.ToS != *ff.tos {
-			continue
-		}
-		// Filter by input interface (by index or name)
-		if ff.inIface != "" {
-			// Try numeric comparison first
-			if ifNum, err := strconv.ParseUint(ff.inIface, 10, 32); err == nil {
-				if f.InputIface != uint32(ifNum) {
-					continue
-				}
-				// Note: String-based interface filtering requires interface names to be set in the flow.
-				// For now, we only support numeric interface filtering in the filter function.
-				// The name-based filtering is handled in the display layer.
-			}
-		}
-		// Filter by output interface (by index)
-		if ff.outIface != "" {
-			if ifNum, err := strconv.ParseUint(ff.outIface, 10, 32); err == nil {
-				if f.OutputIface != uint32(ifNum) {
-					continue
-				}
-			}
-		}
-		// Filter by source AS
-		if ff.srcAS != nil && f.SrcAS != *ff.srcAS {
-			continue
-		}
-		// Filter by destination AS
-		if ff.dstAS != nil && f.DstAS != *ff.dstAS {
-			continue
-		}
-		// Filter by source MAC
-		if ff.srcMAC != "" && !strings.EqualFold(model.FormatMAC(f.SrcMAC), ff.srcMAC) {
-			continue
-		}
-		// Filter by destination MAC
-		if ff.dstMAC != "" && !strings.EqualFold(model.FormatMAC(f.DstMAC), ff.dstMAC) {
-			continue
-		}
-		// Filter by VLAN
-		if ff.vlan != nil && f.VLAN != *ff.vlan {
-			continue
-		}
-		// Filter by ethernet type
-		if ff.etherType != nil && f.EtherType != *ff.etherType {
-			continue
-		}
-		// Filter by exporter IP
-		if ff.exporter != "" && !matchIP(f.ExporterIP, ff.exporter) {
-			continue
-		}
-		// TCP Quality filters
-		// Note: RTT is stored in microseconds, filter is also in microseconds
-		if ff.rttMin != nil && f.RTTMicros < *ff.rttMin {
-			continue
-		}
-		if ff.rttMax != nil && f.RTTMicros > *ff.rttMax {
-			continue
-		}
-		// Filter by retransmissions (minimum)
-		if ff.retransMin != nil && f.Retransmissions < *ff.retransMin {
-			continue
-		}
-		// Filter by out-of-order packets (minimum)
-		if ff.oooMin != nil && f.OutOfOrder < *ff.oooMin {
-			continue
-		}
-		// Filter by packet loss (minimum)
-		if ff.lossMin != nil && f.PacketLoss < *ff.lossMin {
-			continue
-		}
-		// Filter by jitter (minimum and maximum in microseconds)
-		if ff.jitterMin != nil && f.JitterMicros < *ff.jitterMin {
-			continue
-		}
-		if ff.jitterMax != nil && f.JitterMicros > *ff.jitterMax {
-			continue
-		}
-		// Filter by MOS (minimum score)
-		if ff.mosMin != nil && f.MOS < *ff.mosMin {
-			continue
-		}
-		result = append(result, f)
-	}
-	return result
-}
-
-// matchIP reports whether ip matches the filter. The filter may be a full IP
-// (exact match), a CIDR (e.g. "10.0.0.0/8"), or a partial dotted-quad prefix
-// (e.g. "10.0.1" meaning 10.0.1.0/24, "10" meaning 10.0.0.0/8).
-func matchIP(ip net.IP, filter string) bool {
-	if ip == nil || filter == "" {
-		return false
-	}
-	if _, cidr, err := net.ParseCIDR(filter); err == nil {
-		return cidr.Contains(ip)
-	}
-	if pip := net.ParseIP(filter); pip != nil {
-		return ip.Equal(pip)
-	}
-	if parts := strings.Split(filter, "."); len(parts) >= 1 && len(parts) <= 4 {
-		var octets [4]byte
-		ok := true
-		for i, p := range parts {
-			v, err := strconv.Atoi(p)
-			if err != nil || v < 0 || v > 255 {
-				ok = false
-				break
-			}
-			octets[i] = byte(v)
-		}
-		if ok {
-			prefix := net.IPNet{IP: net.IPv4(octets[0], octets[1], octets[2], octets[3]), Mask: net.CIDRMask(len(parts)*8, 32)}
-			return prefix.Contains(ip)
-		}
-	}
-	return ip.String() == filter
 }
 
 // --- Active Hosts handler ---
@@ -1976,7 +1435,6 @@ type MapMarker struct {
 // MapPageData holds all data for the geo map template.
 type MapPageData struct {
 	Markers     []MapMarker
-	MarkersJSON string
 	TotalHosts  int
 	MappedHosts int
 }
@@ -1994,6 +1452,8 @@ func (s *Server) handleMap(w http.ResponseWriter, r *http.Request) {
 
 	data := s.buildMapData(flows)
 
+	// Map tiles come from OpenStreetMap; everything else is served locally.
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy(mapTileOrigin))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.tmplMap.ExecuteTemplate(w, "layout", data); err != nil {
 		logging.Default().Error("Template execute error: %v", err)
@@ -2036,6 +1496,10 @@ func (s *Server) buildMapData(flows []model.Flow) MapPageData {
 		if info.Country == "" || info.Country == "LAN" || (info.Latitude == 0 && info.Longitude == 0) {
 			continue
 		}
+		location := info.Country
+		if info.City != "" {
+			location = info.City + ", " + info.Country
+		}
 		markers = append(markers, MapMarker{
 			IP:      ip,
 			Lat:     info.Latitude,
@@ -2043,23 +1507,15 @@ func (s *Server) buildMapData(flows []model.Flow) MapPageData {
 			Country: info.Country,
 			City:    info.City,
 			Bytes:   bytes,
-			Label:   fmt.Sprintf("%s (%s, %s) — %s", ip, info.City, info.Country, util.FormatBytes(bytes)),
+			Label:   fmt.Sprintf("%s (%s) — %s", ip, location, util.FormatBytes(bytes)),
 		})
 	}
 
 	// Sort by bytes descending.
 	sortByBytes(markers, func(e MapMarker) uint64 { return e.Bytes })
 
-	// Generate JSON for markers to avoid JavaScript escaping issues
-	markersJSON, err := json.Marshal(markers)
-	if err != nil {
-		// Fallback to empty array if marshaling fails
-		markersJSON = []byte("[]")
-	}
-
 	return MapPageData{
 		Markers:     markers,
-		MarkersJSON: string(markersJSON),
 		TotalHosts:  len(hostBytes),
 		MappedHosts: len(markers),
 	}
@@ -2083,100 +1539,143 @@ type ReportPageData struct {
 	TotalPkts  uint64
 	TotalFlows int64
 	Error      string
+
+	// MetricTotal and MetricPeak scale the bars: shares of the total in the
+	// table, relative to the highest bucket in the trend chart.
+	MetricTotal uint64
+	MetricPeak  uint64
+	Submitted   bool // a report was requested, even if it is empty
+}
+
+// MetricOf returns a row's value for the selected metric.
+func (d ReportPageData) MetricOf(row storage.ReportRow) uint64 {
+	return reportMetric(d.Metric, row.TotalBytes, row.TotalPackets, row.FlowCount)
+}
+
+// PointMetric returns a time bucket's value for the selected metric.
+func (d ReportPageData) PointMetric(p storage.TimeSeriesPoint) uint64 {
+	return reportMetric(d.Metric, p.TotalBytes, p.TotalPackets, p.FlowCount)
+}
+
+// GroupLabel is the column heading for the selected grouping.
+func (d ReportPageData) GroupLabel() string {
+	labels := map[string]string{
+		"app_proto": "Application", "app_category": "Category", "src_addr": "Source IP",
+		"dst_addr": "Destination IP", "protocol": "Protocol", "dst_port": "Destination Port",
+		"src_as": "Source AS", "dst_as": "Destination AS",
+	}
+	if label, ok := labels[d.GroupBy]; ok {
+		return label
+	}
+	return d.GroupBy
+}
+
+// FormatMetric formats a value of the selected metric.
+func (d ReportPageData) FormatMetric(v uint64) string {
+	if d.Metric == "bytes" {
+		return util.FormatBytes(v)
+	}
+	return util.FormatCount(v) + " " + d.Metric
+}
+
+func reportMetric(metric string, bytes, packets uint64, flows int64) uint64 {
+	switch metric {
+	case "packets":
+		return packets
+	case "flows":
+		return uint64(max(flows, 0))
+	default:
+		return bytes
+	}
+}
+
+// reportParams are the parameters shared by the report page and its export.
+type reportParams struct {
+	start, end      time.Time
+	groupBy, metric string
+}
+
+func parseReportParams(q url.Values) (reportParams, error) {
+	p := reportParams{groupBy: q.Get("group_by"), metric: q.Get("metric")}
+	if p.groupBy == "" {
+		p.groupBy = "app_proto"
+	}
+	switch p.metric {
+	case "":
+		p.metric = "bytes"
+	case "bytes", "packets", "flows":
+	default:
+		return p, errors.New("invalid metric")
+	}
+	var ok bool
+	if p.start, ok = parseTimeFilter(q.Get("start")); !ok {
+		return p, errors.New("invalid start time")
+	}
+	if p.end, ok = parseTimeFilter(q.Get("end")); !ok {
+		return p, errors.New("invalid end time")
+	}
+	if p.end.Before(p.start) {
+		return p, errors.New("the end time is before the start time")
+	}
+	return p, nil
 }
 
 func (s *Server) handleReports(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
-	defaultStart := now.Add(-1 * time.Hour).Format("2006-01-02T15:04")
-	defaultEnd := now.Format("2006-01-02T15:04")
-
 	data := ReportPageData{
-		StartTime: defaultStart,
-		EndTime:   defaultEnd,
+		StartTime: now.Add(-1 * time.Hour).Format("2006-01-02T15:04"),
+		EndTime:   now.Format("2006-01-02T15:04"),
 		GroupBy:   "app_proto",
 		Metric:    "bytes",
 	}
 
-	// If no query parameters, just show the form.
-	q := r.URL.Query()
-	if q.Get("start") == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := s.tmplReports.ExecuteTemplate(w, "layout", data); err != nil {
-			logging.Default().Error("Template execute error: %v", err)
-		}
-		return
+	// Without query parameters, just show the form.
+	if q := r.URL.Query(); q.Get("start") != "" {
+		s.runReport(q, &data)
 	}
-
-	// Parse form inputs.
-	data.StartTime = q.Get("start")
-	data.EndTime = q.Get("end")
-	data.GroupBy = q.Get("group_by")
-	data.Metric = q.Get("metric")
-
-	if data.GroupBy == "" {
-		data.GroupBy = "app_proto"
-	}
-	if data.Metric == "" {
-		data.Metric = "bytes"
-	}
-
-	startTime, err := time.Parse("2006-01-02T15:04", data.StartTime)
-	if err != nil {
-		data.Error = "Invalid start time format"
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = s.tmplReports.ExecuteTemplate(w, "layout", data)
-		return
-	}
-	endTime, err := time.Parse("2006-01-02T15:04", data.EndTime)
-	if err != nil {
-		data.Error = "Invalid end time format"
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = s.tmplReports.ExecuteTemplate(w, "layout", data)
-		return
-	}
-
-	if s.reportSvc == nil {
-		data.Error = "SQLite store not configured"
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = s.tmplReports.ExecuteTemplate(w, "layout", data)
-		return
-	}
-
-	// Run aggregate query.
-	rows, err := s.reportSvc.QueryReport(startTime, endTime, data.GroupBy)
-	if err != nil {
-		data.Error = fmt.Sprintf("Report query failed: %v", err)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = s.tmplReports.ExecuteTemplate(w, "layout", data)
-		return
-	}
-
-	// Run time-series query — auto-select bucket size.
-	dur := endTime.Sub(startTime)
-	bucketSec := chooseBucket(dur)
-	ts, err := s.reportSvc.QueryTimeSeries(startTime, endTime, bucketSec)
-	if err != nil {
-		logging.Default().Warn("Time-series query failed: %v", err)
-	}
-
-	var totalB, totalP uint64
-	var totalF int64
-	for _, row := range rows {
-		totalB += row.TotalBytes
-		totalP += row.TotalPackets
-		totalF += row.FlowCount
-	}
-
-	data.Rows = rows
-	data.TimeSeries = ts
-	data.HasResults = len(rows) > 0
-	data.TotalBytes = totalB
-	data.TotalPkts = totalP
-	data.TotalFlows = totalF
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.tmplReports.ExecuteTemplate(w, "layout", data); err != nil {
 		logging.Default().Error("Template execute error: %v", err)
+	}
+}
+
+// runReport fills data with the report requested by q, or sets data.Error.
+func (s *Server) runReport(q url.Values, data *ReportPageData) {
+	data.StartTime, data.EndTime = q.Get("start"), q.Get("end")
+	p, err := parseReportParams(q)
+	data.GroupBy, data.Metric = p.groupBy, p.metric
+	if err != nil {
+		data.Error = err.Error()
+		return
+	}
+	if s.reportSvc == nil {
+		data.Error = "SQLite store not configured"
+		return
+	}
+
+	rows, err := s.reportSvc.QueryReport(p.start, p.end, p.groupBy, p.metric)
+	if err != nil {
+		data.Error = fmt.Sprintf("Report query failed: %v", err)
+		return
+	}
+
+	ts, err := s.reportSvc.QueryTimeSeries(p.start, p.end, chooseBucket(p.end.Sub(p.start)))
+	if err != nil {
+		logging.Default().Warn("Time-series query failed: %v", err)
+	}
+
+	data.Submitted = true
+	data.Rows, data.TimeSeries = rows, ts
+	data.HasResults = len(rows) > 0
+	for _, row := range rows {
+		data.TotalBytes += row.TotalBytes
+		data.TotalPkts += row.TotalPackets
+		data.TotalFlows += row.FlowCount
+		data.MetricTotal += data.MetricOf(row)
+	}
+	for _, point := range ts {
+		data.MetricPeak = max(data.MetricPeak, data.PointMetric(point))
 	}
 }
 
@@ -2205,28 +1704,17 @@ func (s *Server) handleReportsExport(w http.ResponseWriter, r *http.Request) {
 		format = "csv"
 	}
 
-	startTime, err := time.Parse("2006-01-02T15:04", q.Get("start"))
+	p, err := parseReportParams(q)
 	if err != nil {
-		http.Error(w, "Invalid start time", http.StatusBadRequest)
+		http.Error(w, "Invalid report parameters: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	endTime, err := time.Parse("2006-01-02T15:04", q.Get("end"))
-	if err != nil {
-		http.Error(w, "Invalid end time", http.StatusBadRequest)
-		return
-	}
-
-	groupBy := q.Get("group_by")
-	if groupBy == "" {
-		groupBy = "app_proto"
-	}
-
 	if s.reportSvc == nil {
 		http.Error(w, "SQLite store not configured", http.StatusInternalServerError)
 		return
 	}
 
-	rows, err := s.reportSvc.QueryReport(startTime, endTime, groupBy)
+	rows, err := s.reportSvc.QueryReport(p.start, p.end, p.groupBy, p.metric)
 	if err != nil {
 		httpError(w, r, "Query failed", http.StatusInternalServerError, err)
 		return
@@ -2236,20 +1724,28 @@ func (s *Server) handleReportsExport(w http.ResponseWriter, r *http.Request) {
 	case "json":
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Disposition", "attachment; filename=flowlens-report.json")
-		_, _ = fmt.Fprint(w, "[") // nolint:errcheck // error ignored when writing to HTTP response
-		for i, row := range rows {
-			if i > 0 {
-				_, _ = fmt.Fprint(w, ",") // nolint:errcheck // error ignored when writing to HTTP response
-			}
-			_, _ = fmt.Fprintf(w, `{"group":%q,"bytes":%d,"packets":%d,"flows":%d,"avg_bytes":%.1f}`, // nolint:errcheck // error ignored when writing to HTTP response
-				row.GroupKey, row.TotalBytes, row.TotalPackets, row.FlowCount, row.AvgBytes)
+		type exportRow struct {
+			Group    string  `json:"group"`
+			Bytes    uint64  `json:"bytes"`
+			Packets  uint64  `json:"packets"`
+			Flows    int64   `json:"flows"`
+			AvgBytes float64 `json:"avg_bytes"`
 		}
-		_, _ = fmt.Fprint(w, "]") // nolint:errcheck // error ignored when writing to HTTP response
+		out := make([]exportRow, 0, len(rows))
+		for _, row := range rows {
+			out = append(out, exportRow{
+				Group: row.GroupKey, Bytes: row.TotalBytes, Packets: row.TotalPackets,
+				Flows: row.FlowCount, AvgBytes: math.Round(row.AvgBytes*10) / 10,
+			})
+		}
+		if err := json.NewEncoder(w).Encode(out); err != nil {
+			logging.Default().Error("Report JSON export error: %v", err)
+		}
 	default: // CSV
 		w.Header().Set("Content-Type", "text/csv")
 		w.Header().Set("Content-Disposition", "attachment; filename=flowlens-report.csv")
 		csvWriter := csv.NewWriter(w)
-		_ = csvWriter.Write([]string{groupBy, "bytes", "packets", "flows", "avg_bytes"})
+		_ = csvWriter.Write([]string{p.groupBy, "bytes", "packets", "flows", "avg_bytes"})
 		for _, row := range rows {
 			_ = csvWriter.Write([]string{
 				row.GroupKey,
@@ -2315,7 +1811,6 @@ type AboutPageData struct {
 	GeoIPPath          string
 	AnalysisInterval   string
 	TopTalkersCount    int
-	BaselineWindow     string
 	ScanThreshold      int
 	QueryWindow        string
 	WebListen          string
@@ -2358,7 +1853,6 @@ func (s *Server) handleAbout(w http.ResponseWriter, r *http.Request) {
 		GeoIPPath:          s.fullCfg.Storage.GeoIPPath,
 		AnalysisInterval:   s.fullCfg.Analysis.Interval.String(),
 		TopTalkersCount:    s.fullCfg.Analysis.TopTalkersCount,
-		BaselineWindow:     s.fullCfg.Analysis.AnomalyBaselineWindow.String(),
 		ScanThreshold:      s.fullCfg.Analysis.ScanThreshold,
 		QueryWindow:        s.fullCfg.Analysis.QueryWindow.String(),
 		WebListen:          s.fullCfg.Web.Listen,
@@ -2441,24 +1935,19 @@ func (s *Server) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate device against configured allowed interfaces.
-	allowed := s.captureMgr.Interfaces()
-	if len(allowed) > 0 {
-		found := false
-		for _, iface := range allowed {
-			if iface == device {
-				found = true
-				break
-			}
-		}
-		if !found {
-			http.Error(w, fmt.Sprintf("Device %q is not in the allowed capture interfaces list", device), http.StatusForbidden)
-			return
-		}
+	// Only configured interfaces may be captured; with none configured, capturing
+	// from the web UI is disabled.
+	if !slices.Contains(s.captureMgr.Interfaces(), device) {
+		http.Error(w, fmt.Sprintf("Device %q is not in the allowed capture interfaces list", device), http.StatusForbidden)
+		return
 	}
 
 	_, err := s.captureMgr.Start(device, bpf)
-	if err != nil {
+	switch {
+	case errors.Is(err, capture.ErrInvalidFilter), errors.Is(err, capture.ErrInvalidDevice):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case err != nil:
 		httpError(w, r, "Failed to start capture", http.StatusInternalServerError, err)
 		return
 	}
@@ -2483,7 +1972,12 @@ func (s *Server) handleCaptureStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.captureMgr.Stop(id); err != nil {
+	err := s.captureMgr.Stop(id)
+	if errors.Is(err, capture.ErrSessionNotFound) {
+		http.Error(w, "Capture session not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
 		httpError(w, r, "Failed to stop capture", http.StatusInternalServerError, err)
 		return
 	}
@@ -2523,6 +2017,7 @@ func (s *Server) handleCaptureDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	allowLongTransfer(w)
 	w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filename)))
 	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
@@ -2767,10 +2262,7 @@ func (s *Server) handleExporters(w http.ResponseWriter, r *http.Request) {
 
 	for _, f := range flows {
 		totalBytes += f.Bytes
-		ip := model.SafeIPString(f.ExporterIP)
-		if ip == "" || ip == "<nil>" {
-			ip = "unknown"
-		}
+		ip := optionalIP(f.ExporterIP, "unknown")
 		if a, ok := aggMap[ip]; ok {
 			a.bytes += f.Bytes
 			a.packets += f.Packets
@@ -2799,7 +2291,7 @@ func (s *Server) handleExporters(w http.ResponseWriter, r *http.Request) {
 		var topProto uint8
 		var maxCount int
 		for proto, count := range a.protoCount {
-			if count > maxCount {
+			if count > maxCount || (count == maxCount && proto < topProto) {
 				topProto = proto
 				maxCount = count
 			}
@@ -2833,30 +2325,6 @@ func (s *Server) handleExporters(w http.ResponseWriter, r *http.Request) {
 
 // --- Sessions (bidirectional flow conversations) ---
 
-// SessionEntry represents a bidirectional flow session (conversation).
-type SessionEntry struct {
-	SrcAddr    string
-	DstAddr    string
-	SrcPort    uint16
-	DstPort    uint16
-	Protocol   string
-	Proto      uint8
-	Bytes      uint64
-	Packets    uint64
-	FlowCount  int
-	BytesStr   string
-	PktsStr    string
-	FirstSeen  time.Time
-	LastSeen   time.Time
-	Duration   string
-	Throughput string
-	AppProto   string
-	Retrans    uint32
-	OOO        uint32
-	Loss       uint32
-	TCPFlags   string
-}
-
 // SessionsPageData holds data for the sessions template.
 type SessionsPageData struct {
 	Sessions      []SessionEntry
@@ -2865,6 +2333,8 @@ type SessionsPageData struct {
 	TotalPackets  uint64
 	Window        time.Duration
 	FilterIP      string
+	FilterErr     string
+	Import        *importNotice // result of a PCAP import, if one just finished
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
@@ -2873,133 +2343,26 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		window = time.Hour
 	}
 
-	all, err := s.flowSvc.RecentFlows(window, 0)
+	flows, err := s.flowSvc.RecentFlows(window, 0)
 	if err != nil {
-		logging.Default().Warn("Sessions: ring buffer query error: %v", err)
+		httpError(w, r, "Failed to query flows", http.StatusInternalServerError, err)
+		return
 	}
 
-	type sessKey struct {
-		lo, hi         string
-		loPort, hiPort uint16
-		proto          uint8
-	}
-	type sessAgg struct {
-		srcAddr, dstAddr   string
-		srcPort, dstPort   uint16
-		proto              uint8
-		bytes, packets     uint64
-		flowCount          int
-		first, last        time.Time
-		retrans, ooo, loss uint32
-		appProto           string
-		tcpFlags           uint8
-	}
-
-	agg := make(map[sessKey]*sessAgg)
-
-	for _, f := range all {
-		src := model.SafeIPString(f.SrcAddr)
-		dst := model.SafeIPString(f.DstAddr)
-		lo, hi := src, dst
-		loPort, hiPort := f.SrcPort, f.DstPort
-		if lo > hi || (lo == hi && loPort > hiPort) {
-			lo, hi = hi, lo
-			loPort, hiPort = hiPort, loPort
-		}
-		k := sessKey{lo: lo, hi: hi, loPort: loPort, hiPort: hiPort, proto: f.Protocol}
-
-		if a, ok := agg[k]; ok {
-			a.bytes += f.Bytes
-			a.packets += f.Packets
-			a.flowCount++
-			a.retrans += f.Retransmissions
-			a.ooo += f.OutOfOrder
-			a.loss += f.PacketLoss
-			a.tcpFlags |= f.TCPFlags
-			// Track firstSeen as min(f.Timestamp - f.Duration) when Duration > 0,
-			// since collectors typically set Timestamp to the flow end time.
-			flowStart := f.Timestamp
-			if f.Duration > 0 {
-				flowStart = f.Timestamp.Add(-f.Duration)
-			}
-			if flowStart.Before(a.first) {
-				a.first = flowStart
-			}
-			if f.Timestamp.After(a.last) {
-				a.last = f.Timestamp
-			}
-		} else {
-			flowStart := f.Timestamp
-			if f.Duration > 0 {
-				flowStart = f.Timestamp.Add(-f.Duration)
-			}
-			agg[k] = &sessAgg{
-				srcAddr: src, dstAddr: dst,
-				srcPort: f.SrcPort, dstPort: f.DstPort,
-				proto: f.Protocol, bytes: f.Bytes, packets: f.Packets,
-				flowCount: 1, first: flowStart, last: f.Timestamp,
-				retrans: f.Retransmissions, ooo: f.OutOfOrder, loss: f.PacketLoss,
-				appProto: model.AppProtocol(f.Protocol, f.SrcPort, f.DstPort),
-				tcpFlags: f.TCPFlags,
-			}
-		}
-	}
-
-	entries := make([]SessionEntry, 0, len(agg))
-	var totalBytes, totalPackets uint64
-
-	for _, a := range agg {
-		dur := a.last.Sub(a.first)
-		var thru string
-		if dur > 0 {
-			thru = formatBPS(a.bytes, dur)
-		}
-		entries = append(entries, SessionEntry{
-			SrcAddr:    a.srcAddr,
-			DstAddr:    a.dstAddr,
-			SrcPort:    a.srcPort,
-			DstPort:    a.dstPort,
-			Protocol:   model.ProtocolName(a.proto),
-			Proto:      a.proto,
-			Bytes:      a.bytes,
-			Packets:    a.packets,
-			FlowCount:  a.flowCount,
-			BytesStr:   util.FormatBytes(a.bytes),
-			PktsStr:    util.FormatCount(a.packets),
-			FirstSeen:  a.first,
-			LastSeen:   a.last,
-			Duration:   formatUptime(dur),
-			Throughput: thru,
-			AppProto:   a.appProto,
-			Retrans:    a.retrans,
-			OOO:        a.ooo,
-			Loss:       a.loss,
-			TCPFlags:   model.FormatTCPFlags(a.tcpFlags),
-		})
-		totalBytes += a.bytes
-		totalPackets += a.packets
-	}
-
-	// Apply IP filter if provided
-	filterIP := r.URL.Query().Get("ip")
-	if filterIP != "" {
-		filtered := make([]SessionEntry, 0, len(entries))
-		for _, e := range entries {
-			if e.SrcAddr == filterIP || e.DstAddr == filterIP {
-				filtered = append(filtered, e)
-			}
-		}
-		entries = filtered
-	}
-
-	sortByBytes(entries, func(e SessionEntry) uint64 { return e.Bytes })
+	// Filter before aggregating so that the totals match the table.
+	q := r.URL.Query()
+	ff := newFlowFilter(url.Values{"ip": q["ip"]}, nil)
+	sessions, totalBytes, totalPackets := buildSessions(filterFlows(flows, ff))
 
 	data := SessionsPageData{
-		Sessions:      entries,
-		TotalSessions: len(entries),
+		Sessions:      sessions,
+		TotalSessions: len(sessions),
 		TotalBytes:    totalBytes,
 		TotalPackets:  totalPackets,
-		FilterIP:      filterIP,
+		Window:        window,
+		FilterIP:      ff.params.Get("ip"),
+		FilterErr:     ff.errorMessage(),
+		Import:        parseImportNotice(q, s.fullCfg.Storage.RingBufferCapacity),
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -3013,12 +2376,74 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 // pcapImportMaxSize is the maximum PCAP upload size (200 MB).
 const pcapImportMaxSize = 200 << 20
 
+// importNotice describes a finished PCAP import on the sessions page. It travels
+// in the redirect's query string as numbers and flags only.
+type importNotice struct {
+	Packets   int
+	Kept      int  // packets that fit into the ring buffer
+	Shifted   bool // timestamps were moved into the display window
+	Truncated bool // the file had more packets than can be imported
+}
+
+func (n importNotice) query() string {
+	q := url.Values{"imported": {strconv.Itoa(n.Packets)}}
+	if n.Shifted {
+		q.Set("shifted", "1")
+	}
+	if n.Truncated {
+		q.Set("truncated", "1")
+	}
+	return q.Encode()
+}
+
+func parseImportNotice(q url.Values, capacity int) *importNotice {
+	packets, err := strconv.Atoi(q.Get("imported"))
+	if err != nil || packets <= 0 {
+		return nil
+	}
+	kept := packets
+	if capacity > 0 {
+		kept = min(kept, capacity)
+	}
+	return &importNotice{
+		Packets: packets, Kept: kept,
+		Shifted: q.Get("shifted") == "1", Truncated: q.Get("truncated") == "1",
+	}
+}
+
+// rebaseFlows moves flows in time so that the newest one is at now, unless all of
+// them already lie within the window before now. Views and analyzers only look at
+// that window, so an older capture would otherwise be invisible.
+func rebaseFlows(flows []model.Flow, window time.Duration, now time.Time) bool {
+	if len(flows) == 0 {
+		return false
+	}
+	oldest, newest := flows[0].Timestamp, flows[0].Timestamp
+	for _, f := range flows {
+		if f.Timestamp.Before(oldest) {
+			oldest = f.Timestamp
+		}
+		if f.Timestamp.After(newest) {
+			newest = f.Timestamp
+		}
+	}
+	if !oldest.Before(now.Add(-window)) && !newest.After(now) {
+		return false
+	}
+	shift := now.Sub(newest)
+	for i := range flows {
+		flows[i].Timestamp = flows[i].Timestamp.Add(shift)
+	}
+	return true
+}
+
 func (s *Server) handlePcapImport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	allowLongTransfer(w)
 	r.Body = http.MaxBytesReader(w, r.Body, pcapImportMaxSize)
 
 	// Use MultipartReader for streaming instead of ParseMultipartForm.
@@ -3072,7 +2497,13 @@ func (s *Server) handlePcapImport(w http.ResponseWriter, r *http.Request) {
 	defer pcapReader.Close() // nolint:errcheck // error ignored on cleanup
 
 	flows, err := capture.ReadPcapFlows(pcapReader)
-	if err != nil {
+	notice := importNotice{Truncated: errors.Is(err, capture.ErrPcapTruncated)}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, fmt.Sprintf("File is larger than %d MB", pcapImportMaxSize>>20), http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil && !notice.Truncated {
 		http.Error(w, fmt.Sprintf("Failed to parse PCAP: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -3088,6 +2519,13 @@ func (s *Server) handlePcapImport(w http.ResponseWriter, r *http.Request) {
 	// Stitch bidirectional flows for RTT estimation.
 	model.StitchFlows(flows)
 
+	window := s.fullCfg.Storage.RingBufferDuration
+	if window <= 0 {
+		window = 10 * time.Minute
+	}
+	notice.Packets = len(flows)
+	notice.Shifted = rebaseFlows(flows, window, time.Now())
+
 	// Insert into ring buffer for analysis.
 	if err := s.flowSvc.InsertFlows(flows); err != nil {
 		httpError(w, r, "Failed to import flows", http.StatusInternalServerError, err)
@@ -3095,7 +2533,7 @@ func (s *Server) handlePcapImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logging.Default().Info("PCAP import: %d flows imported", len(flows))
-	http.Redirect(w, r, "/sessions", http.StatusSeeOther)
+	http.Redirect(w, r, "/sessions?"+notice.query(), http.StatusSeeOther)
 }
 
 // --- sFlow Interface Counters page ---
@@ -3233,227 +2671,20 @@ func (s *Server) handleCounters(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// --- Filter Preset Handlers (Phase 3) ---
-
-// filterPresetsFile is the path to the filter presets storage file
-const filterPresetsFile = "data/filter_presets.json"
-
-// presetsMu serializes load/save cycles of the presets file so concurrent
-// save/delete requests cannot clobber each other.
-var presetsMu sync.Mutex
-
-// SaveFilterPreset saves a new filter preset to the presets file
-func (s *Server) handleSaveFilterPreset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/flows", http.StatusSeeOther)
-		return
-	}
-
-	name := strings.TrimSpace(r.FormValue("name"))
-	description := strings.TrimSpace(r.FormValue("description"))
-
-	if name == "" {
-		http.Redirect(w, r, "/flows?preset_err=Name is required", http.StatusSeeOther)
-		return
-	}
-
-	// Build the query string from all filter parameters. r.Form contains both
-	// URL query and POST body values, so presets capture the current filters
-	// even though the save form POSTs the fields in the request body.
-	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/flows?preset_err=Invalid form data", http.StatusSeeOther)
-		return
-	}
-	query := url.Values{}
-	for k, vs := range r.Form {
-		cp := make([]string, len(vs))
-		copy(cp, vs)
-		query[k] = cp
-	}
-	// Remove non-filter parameters
-	query.Del("preset_err")
-	query.Del("save_preset")
-	query.Del("load_preset")
-	query.Del("delete_preset")
-	query.Del("page")
-	query.Del("name")
-	query.Del("description")
-	query.Del("csrf_token")
-
-	filters := query.Encode()
-
-	// Create new preset
-	preset := FilterPreset{
-		Name:        name,
-		Description: description,
-		Filters:     filters,
-		CreatedAt:   time.Now().Format(time.RFC3339),
-	}
-
-	presetsMu.Lock()
-	defer presetsMu.Unlock()
-
-	// Load existing presets
-	presets, err := s.loadFilterPresets()
-	if err != nil && !os.IsNotExist(err) {
-		logging.Default().Error("Failed to load filter presets: %v", err)
-		presets = []FilterPreset{}
-	}
-
-	// Check for duplicate name
-	for _, p := range presets {
-		if p.Name == name {
-			http.Redirect(w, r, "/flows?preset_err=Preset with this name already exists", http.StatusSeeOther)
-			return
-		}
-	}
-
-	// Add new preset
-	presets = append(presets, preset)
-
-	// Save presets
-	if err := s.saveFilterPresets(presets); err != nil {
-		logging.Default().Error("Failed to save filter preset: %v", err)
-		http.Redirect(w, r, "/flows?preset_err=Failed to save preset", http.StatusSeeOther)
-		return
-	}
-
-	http.Redirect(w, r, "/flows?preset_err=Preset saved successfully", http.StatusSeeOther)
-}
-
-// LoadFilterPresets loads filter presets from the presets file
-func (s *Server) loadFilterPresets() ([]FilterPreset, error) {
-	if _, err := os.Stat(filterPresetsFile); os.IsNotExist(err) {
-		return []FilterPreset{}, nil
-	}
-
-	data, err := os.ReadFile(filterPresetsFile)
-	if err != nil {
-		return nil, err
-	}
-
-	var presets []FilterPreset
-	if err := json.Unmarshal(data, &presets); err != nil {
-		return nil, err
-	}
-
-	return presets, nil
-}
-
-// SaveFilterPresets saves filter presets to the presets file
-func (s *Server) saveFilterPresets(presets []FilterPreset) error {
-	// Ensure data directory exists
-	if err := os.MkdirAll(filepath.Dir(filterPresetsFile), 0755); err != nil {
-		return err
-	}
-
-	data, err := json.MarshalIndent(presets, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(filterPresetsFile, data, 0644)
-}
-
-// handleLoadFilterPreset loads a filter preset and redirects to flows with the preset filters
-func (s *Server) handleLoadFilterPreset(w http.ResponseWriter, r *http.Request) {
-	name := r.URL.Query().Get("name")
-	if name == "" {
-		http.Redirect(w, r, "/flows", http.StatusSeeOther)
-		return
-	}
-
-	presets, err := s.loadFilterPresets()
-	if err != nil {
-		logging.Default().Error("Failed to load filter presets: %v", err)
-		http.Redirect(w, r, "/flows?preset_err=Failed to load presets", http.StatusSeeOther)
-		return
-	}
-
-	var preset *FilterPreset
-	for _, p := range presets {
-		if p.Name == name {
-			preset = &p
-			break
-		}
-	}
-
-	if preset == nil {
-		http.Redirect(w, r, "/flows?preset_err=Preset not found", http.StatusSeeOther)
-		return
-	}
-
-	// Redirect to flows with the preset filters
-	http.Redirect(w, r, "/flows?"+preset.Filters, http.StatusSeeOther)
-}
-
-// handleDeleteFilterPreset deletes a filter preset
-func (s *Server) handleDeleteFilterPreset(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/flows", http.StatusSeeOther)
-		return
-	}
-
-	name := r.FormValue("name")
-	if name == "" {
-		http.Redirect(w, r, "/flows?preset_err=Preset name is required", http.StatusSeeOther)
-		return
-	}
-
-	presetsMu.Lock()
-	defer presetsMu.Unlock()
-
-	presets, err := s.loadFilterPresets()
-	if err != nil && !os.IsNotExist(err) {
-		logging.Default().Error("Failed to load filter presets: %v", err)
-		presets = []FilterPreset{}
-	}
-
-	// Filter out the preset to delete
-	var newPresets []FilterPreset
-	found := false
-	for _, p := range presets {
-		if p.Name == name {
-			found = true
-		} else {
-			newPresets = append(newPresets, p)
-		}
-	}
-
-	if !found {
-		http.Redirect(w, r, "/flows?preset_err=Preset not found", http.StatusSeeOther)
-		return
-	}
-
-	if err := s.saveFilterPresets(newPresets); err != nil {
-		logging.Default().Error("Failed to delete filter preset: %v", err)
-		http.Redirect(w, r, "/flows?preset_err=Failed to delete preset", http.StatusSeeOther)
-		return
-	}
-
-	http.Redirect(w, r, "/flows?preset_err=Preset deleted successfully", http.StatusSeeOther)
-}
-
-// getFilterPresets returns the list of filter presets
-func (s *Server) getFilterPresets() []FilterPreset {
-	presets, err := s.loadFilterPresets()
-	if err != nil {
-		logging.Default().Error("Failed to load filter presets: %v", err)
-		return []FilterPreset{}
-	}
-	return presets
-}
-
+// formatIfSpeed formats an interface speed, e.g. "2.5 Gbps".
 func formatIfSpeed(speed uint64) string {
+	format := func(unit uint64, name string) string {
+		return strconv.FormatFloat(math.Round(float64(speed)/float64(unit)*100)/100, 'f', -1, 64) + " " + name
+	}
 	switch {
 	case speed >= 1_000_000_000:
-		return fmt.Sprintf("%.0f Gbps", float64(speed)/1e9)
+		return format(1_000_000_000, "Gbps")
 	case speed >= 1_000_000:
-		return fmt.Sprintf("%.0f Mbps", float64(speed)/1e6)
+		return format(1_000_000, "Mbps")
 	case speed >= 1_000:
-		return fmt.Sprintf("%.0f Kbps", float64(speed)/1e3)
+		return format(1_000, "Kbps")
 	case speed > 0:
-		return fmt.Sprintf("%d bps", speed)
+		return format(1, "bps")
 	default:
 		return "—"
 	}

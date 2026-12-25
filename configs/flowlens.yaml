@@ -2,7 +2,7 @@ collector:
   netflow_port: 2055          # UDP port for NetFlow v5/v9
   ipfix_port: 4739            # UDP port for IPFIX
   sflow_port: 6343            # UDP port for sFlow v5
-  buffer_size: 65535          # UDP read buffer size in bytes
+  buffer_size: 65535          # kernel receive buffer in bytes (values up to 65535 keep the OS default)
   # rate_limit: 0             # max packets/sec per source IP (0 = unlimited)
   # interface_names:          # optional ifIndex → name mapping for dashboard display
   #   "1": "eth0"
@@ -19,7 +19,7 @@ collector:
   #     device: tap0
   #   - name: "Remote Site"
   #     type: netflow           # additional NetFlow/IPFIX listener
-  #     listen: ":9996"
+  #     listen: ":9996"        # or "192.0.2.1:9996" to bind one address
 
 storage:
   ring_buffer_duration: 10m   # how long to keep flows in memory
@@ -30,8 +30,8 @@ storage:
 analysis:
   interval: 60s               # how often to run analyzers
   top_talkers_count: 10       # number of top talkers to track
-  anomaly_baseline_window: 168h # baseline period for anomaly detection (7 days)
-  scan_threshold: 500         # unique ports in 60s = scan
+  anomaly_baseline_window: 168h # reserved, currently has no effect
+  scan_threshold: 500         # unique port/IP combinations within the query window = scan
 
 web:
   listen: ":8080"             # HTTP listen address
@@ -42,10 +42,10 @@ web:
   # password: ""              # HTTP Basic Auth password
 
 capture:
-  # interfaces:               # network interfaces available for capture
+  # interfaces:               # interfaces the web UI may capture on (none when empty)
   #   - eth0
   #   - eth1
   snaplen: 65535              # packet snapshot length
   dir: "./captures"           # directory for PCAP files
   max_size_mb: 100            # max PCAP file size before rotation (MB)
-  max_files: 10               # max number of PCAP files to keep
+  max_files: 10               # max number of PCAP files to keep per capture session

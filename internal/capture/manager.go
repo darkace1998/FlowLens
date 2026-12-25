@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +34,18 @@ type Session struct {
 	Packets   int64
 	Bytes     int64
 	FileName  string // current PCAP file name prefix
+	Error     string // why the capture ended early (empty if it did not)
 }
+
+// Errors callers can use to tell bad requests from server failures.
+var (
+	ErrInvalidFilter   = errors.New("invalid BPF filter")
+	ErrInvalidDevice   = errors.New("invalid capture device")
+	ErrSessionNotFound = errors.New("capture session not found")
+)
+
+// maxStoppedSessions is how many finished sessions are remembered for display.
+const maxStoppedSessions = 50
 
 // Manager manages packet capture sessions, coordinating between the
 // raw packet capture (Source) and PCAP file writing (PcapWriter).
@@ -44,6 +57,7 @@ type Manager struct {
 }
 
 type activeSession struct {
+	seq      int // creation order
 	session  Session
 	source   *Source
 	writer   *PcapWriter
@@ -64,8 +78,12 @@ func (m *Manager) Start(device, bpf string) (string, error) {
 	// request immediately instead of leaving a dead "running" session behind.
 	if bpf != "" {
 		if _, err := compileBPF(bpf); err != nil {
-			return "", fmt.Errorf("capture manager: invalid BPF filter: %w", err)
+			return "", fmt.Errorf("%w: %w", ErrInvalidFilter, err)
 		}
+	}
+	// The name becomes part of the capture file name.
+	if device == "" || strings.ContainsAny(device, "/\\\x00") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidDevice, device)
 	}
 
 	m.mu.Lock()
@@ -101,6 +119,7 @@ func (m *Manager) Start(device, bpf string) (string, error) {
 	src := NewSource(ifCfg, nil)
 
 	as := &activeSession{
+		seq: m.counter,
 		session: Session{
 			ID:        id,
 			Device:    device,
@@ -116,21 +135,54 @@ func (m *Manager) Start(device, bpf string) (string, error) {
 
 	m.sessions[id] = as
 
+	m.forgetOldSessions()
+
 	// Start capture in a goroutine.
 	go func() {
-		if err := m.runCapture(as); err != nil {
+		err := m.runCapture(as)
+		if err != nil {
 			logging.Default().Error("Capture %s error: %v", id, err)
-			// Mark the session as stopped so it does not linger as "running".
-			m.mu.Lock()
-			if as.session.State == StateRunning {
-				as.session.State = StateStopped
-				as.session.StopTime = time.Now()
-			}
-			m.mu.Unlock()
 		}
+		m.finish(as, err)
 	}()
 
 	return id, nil
+}
+
+// forgetOldSessions drops the oldest finished sessions beyond the display
+// limit. Their capture files stay on disk. The caller must hold m.mu.
+func (m *Manager) forgetOldSessions() {
+	var stopped []*activeSession
+	for _, as := range m.sessions {
+		if as.session.State == StateStopped {
+			stopped = append(stopped, as)
+		}
+	}
+	if len(stopped) <= maxStoppedSessions {
+		return
+	}
+	sort.Slice(stopped, func(i, j int) bool { return stopped[i].seq < stopped[j].seq })
+	for _, as := range stopped[:len(stopped)-maxStoppedSessions] {
+		delete(m.sessions, as.session.ID)
+	}
+}
+
+// finish stops a session, closes its file and records the outcome. Only the
+// first call has an effect, so a stopped session keeps its original stop time.
+func (m *Manager) finish(as *activeSession, cause error) {
+	as.stopOnce.Do(func() {
+		as.source.Stop()
+		_ = as.writer.Close() // nolint:errcheck // nothing to do about a failed close
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		as.session.Packets, as.session.Bytes = as.writer.Stats()
+		as.session.State = StateStopped
+		as.session.StopTime = time.Now()
+		if cause != nil {
+			as.session.Error = cause.Error()
+		}
+	})
 }
 
 // runCapture performs the actual capture using a raw socket and writes packets
@@ -151,41 +203,31 @@ func (m *Manager) runCapture(as *activeSession) error {
 	return as.source.Start()
 }
 
-// Stop stops a capture session.
+// Stop stops a capture session. Stopping a finished session is a no-op.
 func (m *Manager) Stop(id string) error {
 	m.mu.Lock()
 	as, ok := m.sessions[id]
+	m.mu.Unlock()
 	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("capture session %q not found", id)
+		return fmt.Errorf("%w: %q", ErrSessionNotFound, id)
 	}
-	m.mu.Unlock()
-
-	// Signal stop and close writer exactly once.
-	as.stopOnce.Do(func() {
-		as.source.Stop()
-		_ = as.writer.Close()
-	})
-
-	// Update session state.
-	m.mu.Lock()
-	pkts, bytes := as.writer.Stats()
-	as.session.State = StateStopped
-	as.session.StopTime = time.Now()
-	as.session.Packets = pkts
-	as.session.Bytes = bytes
-	m.mu.Unlock()
-
+	m.finish(as, nil)
 	return nil
 }
 
-// Sessions returns a copy of all capture sessions.
+// Sessions returns a copy of all capture sessions, newest first.
 func (m *Manager) Sessions() []Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	result := make([]Session, 0, len(m.sessions))
+	ordered := make([]*activeSession, 0, len(m.sessions))
 	for _, as := range m.sessions {
+		ordered = append(ordered, as)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].seq > ordered[j].seq })
+
+	result := make([]Session, 0, len(ordered))
+	for _, as := range ordered {
 		s := as.session
 		if s.State == StateRunning {
 			pkts, bytes := as.writer.Stats()

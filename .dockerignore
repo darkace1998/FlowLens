@@ -1,0 +1,12 @@
+# Local artifacts only. Tracked files must stay in the build context, or
+# "git describe --dirty" would mark every image as modified.
+/flowlens
+/flowlens.exe
+/data/
+captures/
+*.db
+*.db-wal
+*.db-shm
+coverage.out
+.idea/
+.vscode/

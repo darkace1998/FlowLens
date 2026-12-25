@@ -50,7 +50,7 @@ func FuzzDecodeNetFlowV9(f *testing.F) {
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		cache := NewNFV9TemplateCache()
+		cache := NewTemplateCache()
 		DecodeNetFlowV9(data, net.ParseIP("10.0.0.1"), cache)
 	})
 }
@@ -76,7 +76,7 @@ func FuzzDecodeIPFIX(f *testing.F) {
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		cache := NewIPFIXTemplateCache()
+		cache := NewTemplateCache()
 		DecodeIPFIX(data, net.ParseIP("10.0.0.1"), cache)
 	})
 }

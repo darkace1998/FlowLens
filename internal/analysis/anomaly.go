@@ -18,8 +18,8 @@ type AnomalyDetector struct{}
 
 func (AnomalyDetector) Name() string { return "Anomaly Detection" }
 
-// Analyze compares the most recent analysis interval's traffic against
-// the average and standard deviation computed over the baseline window.
+// Analyze compares the most recent analysis interval's traffic against the
+// average and standard deviation over the rest of the query window.
 // It generates advisories when current traffic deviates significantly.
 func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig) []Advisory {
 	// Use the analysis interval as the "current" sample window.
@@ -45,7 +45,7 @@ func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig)
 	// Use the remaining flows as the baseline.
 	baselineCutoff := now.Add(-window)
 
-	var currentBytes, currentPkts uint64
+	var currentBytes uint64
 	var currentCount int
 
 	type bucket struct {
@@ -65,7 +65,6 @@ func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig)
 		if !f.Timestamp.Before(currentCutoff) {
 			// Current window.
 			currentBytes += f.Bytes
-			currentPkts += f.Packets
 			currentCount++
 		} else if !f.Timestamp.Before(baselineCutoff) {
 			// Baseline: assign to appropriate bucket.
@@ -110,8 +109,15 @@ func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig)
 
 	var advisories []Advisory
 
+	// No flows at all is the most severe drop, but only when traffic is normally
+	// continuous; quiet networks have empty intervals all the time.
+	silent := currentCount == 0
+	if silent && nonEmptyBuckets*2 < bucketCount {
+		return nil
+	}
+
 	// Check for spike: current > mean + 2*stddev.
-	if currentCount > 0 && meanBytes > 0 {
+	if meanBytes > 0 {
 		curB := float64(currentBytes)
 		spikeThreshold := meanBytes + 2*stddevBytes
 		dropThreshold := meanBytes / 4
@@ -128,7 +134,7 @@ func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig)
 				Timestamp: now,
 				Title:     "Traffic Spike Detected",
 				Description: fmt.Sprintf(
-					"Current interval: %s bytes (%.1fσ above baseline mean of %s). "+
+					"Current interval: %s (%.1fσ above baseline mean of %s). "+
 						"Baseline stddev: %s over %d samples.",
 					util.FormatBytes(currentBytes),
 					deviations,
@@ -153,7 +159,7 @@ func (AnomalyDetector) Analyze(store storage.Storage, cfg config.AnalysisConfig)
 				Timestamp: now,
 				Title:     "Traffic Drop Detected",
 				Description: fmt.Sprintf(
-					"Current interval: %s bytes (%.0f%% below baseline mean of %s). "+
+					"Current interval: %s (%.0f%% below baseline mean of %s). "+
 						"Possible link failure or upstream issue.",
 					util.FormatBytes(currentBytes),
 					pctDrop,

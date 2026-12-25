@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -294,5 +295,59 @@ func TestDefaultsSecurityFieldsEmpty(t *testing.T) {
 	}
 	if cfg.Collector.RateLimit != 0 {
 		t.Errorf("expected RateLimit 0 by default, got %d", cfg.Collector.RateLimit)
+	}
+}
+
+func TestDefaultsAreValid(t *testing.T) {
+	if err := Defaults().Validate(); err != nil {
+		t.Errorf("default configuration is invalid: %v", err)
+	}
+	if _, err := Load("../../configs/flowlens.yaml"); err != nil {
+		t.Errorf("shipped configuration is invalid: %v", err)
+	}
+}
+
+func TestValidate(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"port too large", func(c *Config) { c.Collector.NetFlowPort = 70000 }, "netflow_port"},
+		{"zero prune interval", func(c *Config) { c.Storage.PruneInterval = 0 }, "prune_interval"},
+		{"negative analysis interval", func(c *Config) { c.Analysis.Interval = -1 }, "analysis.interval"},
+		{"username without password", func(c *Config) { c.Web.Username = "admin" }, "web.username"},
+		{"password without username", func(c *Config) { c.Web.Password = "x" }, "web.username"},
+		{"cert without key", func(c *Config) { c.Web.TLSCert = "cert.pem" }, "web.tls_cert"},
+		{"relative webhook", func(c *Config) { c.Analysis.WebhookURL = "example.com/hook" }, "webhook_url"},
+		{"unknown interface type", func(c *Config) {
+			c.Collector.Interfaces = []InterfaceConfig{{Type: "miror", Device: "eth0"}}
+		}, "unknown type"},
+		{"mirror without device", func(c *Config) {
+			c.Collector.Interfaces = []InterfaceConfig{{Type: "mirror"}}
+		}, "requires a device"},
+		{"netflow without listen", func(c *Config) {
+			c.Collector.Interfaces = []InterfaceConfig{{Name: "site"}}
+		}, "listen address"},
+		{"listen on a hostname", func(c *Config) {
+			c.Collector.Interfaces = []InterfaceConfig{{Listen: "router:2055"}}
+		}, "must be an IP"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Defaults()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Validate() = %v, want an error mentioning %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestListenAddr(t *testing.T) {
+	host, port, err := InterfaceConfig{Listen: "192.168.1.1:4739"}.ListenAddr()
+	if err != nil || host != "192.168.1.1" || port != 4739 {
+		t.Errorf("ListenAddr() = %q, %d, %v", host, port, err)
 	}
 }
